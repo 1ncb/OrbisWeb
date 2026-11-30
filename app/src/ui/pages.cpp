@@ -5,6 +5,7 @@
 // Every setting the app reads is on the Settings page, in groups, with when a change applies: at once,
 // to pages loaded from then on, or after a restart.
 #include "pages.h"
+#include "logins.h"
 
 #include "../common/wisp.h"
 
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <map>
 #include <string>
 #include <sys/stat.h>
@@ -156,7 +158,7 @@ void finish(WebKitURISchemeRequest *request, const std::string &html)
 std::string page_html(const char *page, const std::string &title, const std::string &body, const std::string &notice, bool acted)
 {
     static const char *const NAV[][2] = {
-        {"settings", "Settings"}, {"history", "History"}, {"bookmarks", "Bookmarks"}, {"cookies", "Cookies"}, {"about", "About"}};
+        {"settings", "Settings"}, {"history", "History"}, {"bookmarks", "Bookmarks"}, {"cookies", "Cookies"}, {"extensions", "Extensions"}, {"logins", "Logins"}, {"about", "About"}};
     std::string nav;
     for (const auto &item : NAV)
         nav += std::string("<a class=\"tab") + (strcmp(item[0], page) == 0 ? " on" : "") + "\" href=\"orbisweb://" + item[0] + "\">" + item[1] + "</a>";
@@ -237,11 +239,17 @@ const std::vector<Entry> &entries()
         {"General", "search", "Search engine", "Words typed in the address bar search here", Kind::Choice, "https://www.google.com/search?q=",
          {{"https://www.google.com/search?q=", "Google"}, {"https://duckduckgo.com/?q=", "DuckDuckGo"}, {"https://www.bing.com/search?q=", "Bing"},
           {"https://search.brave.com/search?q=", "Brave"}, {"https://www.startpage.com/do/search?q=", "Startpage"}}, Applies::Now},
+        {"General", "newtab_page", "New tabs show your sites", "Bookmarks and the sites you visit most, as tiles, with a search box. Off: the home page",
+         Kind::Toggle, "1", {}, Applies::Now},
+        {"General", "restore_tabs", "Open the last tabs again", "At the start, the tabs that were open when OrbisWeb last closed",
+         Kind::Choice, "crash", {{"crash", "After a crash or a restart"}, {"always", "Always"}, {"never", "Never"}}, Applies::Now},
 
         {"Privacy", "cookies", "Cookies", "What cookies sites may keep (the Cookies page lists them)", Kind::Choice, "no_third_party",
          {{"always", "Allow all"}, {"no_third_party", "Block third-party"}, {"never", "Block all"}}, Applies::Now},
         {"Privacy", "adblock", "Ad blocking", "EasyList and EasyPrivacy (they compile for a minute the first time)", Kind::Toggle, "0", {}, Applies::Now},
         {"Privacy", "youtube_ad_skip", "Skip YouTube's ads", "With ad blocking on, an ad YouTube still plays ends as it starts", Kind::Toggle, "1", {}, Applies::NewPages},
+        {"Privacy", "save_logins", "Saved logins", "Offers to keep a site's user name and password, and fills them in next time (the Logins page lists them)",
+         Kind::Toggle, "1", {}, Applies::NewPages},
 
         {"Pages and JavaScript", "jit", "JavaScript JIT", "Faster JavaScript: the Baseline and DFG tiers. Off: the interpreter (the switch to try when a page crashes)",
          Kind::Toggle, "1", {}, Applies::Restart},
@@ -307,6 +315,8 @@ const std::vector<Entry> &entries()
         {"Drawing and memory", "memory_limit", "The web process's heap", "MiB of memory for every page together", Kind::Choice, "1536",
          {{"1024", "1 GiB"}, {"1536", "1.5 GiB"}, {"2048", "2 GiB"}}, Applies::Restart},
         {"Drawing and memory", "memory_meter", "Memory meter", "The memory left, on the toolbar", Kind::Toggle, "1", {}, Applies::Restart},
+        {"Drawing and memory", "background_audio", "Sound from hidden tabs", "A tab playing sound keeps playing when another is shown, and never sleeps",
+         Kind::Toggle, "1", {}, Applies::Now},
 
         {"Controller", "pointer_size", "Pointer size", "", Kind::Choice, "160", {{"100", "Small"}, {"160", "Medium"}, {"220", "Large"}, {"300", "Huge"}}, Applies::Restart},
         {"Controller", "gamepad_name", "The controller's name for pages", "What a game's Gamepad API reads (Gamepad.id)", Kind::Text,
@@ -317,6 +327,8 @@ const std::vector<Entry> &entries()
         {"Downloads", "dm_connections", "Connections a file", "", Kind::Choice, "8", {{"1", "1"}, {"4", "4"}, {"8", "8"}, {"16", "16"}}, Applies::Restart},
         {"Downloads", "dm_parallel", "Files at once", "", Kind::Choice, "3", {{"1", "1"}, {"2", "2"}, {"3", "3"}, {"5", "5"}}, Applies::Restart},
         {"Downloads", "dm_seed_minutes", "Seed finished torrents", "", Kind::Choice, "0", {{"0", "No"}, {"10", "10 min"}, {"30", "30 min"}, {"60", "1 hour"}}, Applies::Restart},
+        {"Downloads", "upload_server", "Files from a PC", "A page at http://<this PS4>:8090 for a computer on your network: send files into Downloads, or take them",
+         Kind::Toggle, "0", {}, Applies::Now},
 
         {"Player", "player_threads", "Video decoding threads", "", Kind::Choice, "4", {{"1", "1"}, {"2", "2"}, {"4", "4"}, {"6", "6"}}, Applies::Now},
         {"Player", "player_next", "Play the next file", "At a file's end, the folder's next one plays", Kind::Toggle, "1", {}, Applies::Now},
@@ -1039,9 +1051,220 @@ bool toggle_bookmark(const std::string &uri, const std::string &title)
     return add;
 }
 
+// --- The new tab's page (v1.01): orbisweb://newtab --------------------------------------------------------------
+// A search box and tiles: the bookmarks (newest first), then the sites visited most. Tiles are large so the
+// controller's pointer finds them; the page needs no token (it changes nothing).
+
+std::vector<Suggestion> speed_dial(size_t max)
+{
+    load_history();
+    load_bookmarks();
+    std::vector<Suggestion> out;
+    const auto have = [&](const std::string &uri) {
+        return std::any_of(out.begin(), out.end(), [&](const Suggestion &s) { return s.uri == uri; });
+    };
+    for (auto it = bookmarks.rbegin(); it != bookmarks.rend() && out.size() < max; ++it)
+        if (!have(it->uri))
+            out.push_back({it->uri, it->title, true});
+    std::map<std::string, std::pair<int, std::string>> visits;   // address: times, its newest title
+    for (const Visit &v : history) {
+        auto &entry = visits[v.uri];
+        entry.first++;
+        if (!v.title.empty())
+            entry.second = v.title;
+    }
+    std::vector<std::pair<int, std::string>> ranked;
+    for (const auto &[uri, entry] : visits)
+        ranked.push_back({entry.first, uri});
+    std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    for (const auto &[times, uri] : ranked) {
+        if (out.size() >= max)
+            break;
+        if (!have(uri))
+            out.push_back({uri, visits[uri].second, false});
+    }
+    return out;
+}
+
+std::string newtab_html()
+{
+    std::string tiles;
+    for (const Suggestion &s : speed_dial(18)) {
+        std::string host = host_of(s.uri);
+        if (host.rfind("www.", 0) == 0)
+            host = host.substr(4);
+        const std::string letter = host.empty() ? "?" : std::string(1, static_cast<char>(toupper(static_cast<unsigned char>(host[0]))));
+        // a colour of its own for each site, from its name
+        unsigned hash = 0;
+        for (char c : host)
+            hash = hash * 31 + static_cast<unsigned char>(c);
+        char colour[16];
+        snprintf(colour, sizeof colour, "hsl(%u,55%%,42%%)", hash % 360);
+        tiles += "<a class=\"tile\" href=\"" + esc(s.uri) + "\"><span class=\"letter\" style=\"background:" + colour + "\">" + esc(letter) +
+                 "</span><span class=\"t\">" + esc(s.title.empty() ? host : s.title) + "</span><span class=\"h\">" +
+                 (s.bookmark ? "&#9733; " : "") + esc(host) + "</span></a>";
+    }
+    if (tiles.empty())
+        tiles = "<p class=\"dim\">Sites you bookmark or visit often show here.</p>";
+    // (the search address as a script's string: quotes, backslashes and "<" escaped)
+    std::string search;
+    for (const char *p = wisp_setting("search", "https://www.google.com/search?q="); *p; p++)
+        search += *p == '"' ? std::string("\\\"") : *p == '\\' ? std::string("\\\\") : *p == '<' ? std::string("\\u003c") : std::string(1, *p);
+    return R"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8"><title>New tab</title><style>
+:root { color-scheme: dark; }
+body { margin: 0; background: radial-gradient(circle at 50% 0, #1d2b4a, #202124 60%); color: #e8eaed; font: 22px/1.4 Roboto, "Liberation Sans", sans-serif; min-height: 100vh; }
+main { max-width: 1500px; margin: 0 auto; padding: 70px 48px; }
+form { display: flex; justify-content: center; margin-bottom: 56px; }
+input { width: 900px; font: inherit; font-size: 28px; padding: 20px 32px; border-radius: 40px; border: 2px solid #3c4043; background: #2b2c30; color: #e8eaed; outline: none; }
+input:focus { border-color: #8ab4f8; }
+.grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 22px; }
+.tile { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 26px 12px 20px; border-radius: 22px; background: rgba(43,44,48,.85); color: #e8eaed; text-decoration: none; min-width: 0; }
+.tile:hover, .tile:focus { background: #3c4043; outline: 3px solid #8ab4f8; }
+.letter { width: 86px; height: 86px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 42px; font-weight: bold; color: #fff; }
+.t { font-size: 20px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.h { font-size: 16px; color: #9aa0a6; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dim { color: #9aa0a6; text-align: center; }
+</style></head><body><main>
+<form id="f"><input id="q" placeholder="Search or type an address" autocomplete="off"></form>
+<div class="grid">)HTML" + tiles + R"HTML(</div></main><script>
+const SEARCH = )HTML" + "\"" + search + "\"" + R"HTML(;
+document.getElementById('f').onsubmit = e => {
+  e.preventDefault();
+  const t = document.getElementById('q').value.trim();
+  if (!t) return;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t)) location.href = t;
+  else if (!/\s/.test(t) && (t.includes('.') || t.startsWith('localhost'))) location.href = 'https://' + t;
+  else location.href = SEARCH + encodeURIComponent(t);
+};
+</script></body></html>)HTML";
+}
+
+// --- Saved logins (v1.01): orbisweb://logins ----------------------------------------------------------------------
+
+std::string logins_html(const std::string &notice, bool acted)
+{
+    std::string body = "<h1>Saved logins</h1><p class=\"dim\">Kept on this console in /data/Wisp/logins.tsv, scrambled with a key of its own: "
+                       "out of plain sight, not safe from someone with the console's files. Settings &gt; Privacy &gt; Saved logins turns the offer off.</p>";
+    const std::vector<logins::Login> list = logins::all();
+    body += "<h2>Sites</h2><div class=\"card\">";
+    if (list.empty())
+        body += "<p class=\"dim\">None yet. When you sign in to a site, OrbisWeb offers to keep the login.</p>";
+    for (const logins::Login &l : list)
+        body += "<div class=\"row\"><div class=\"what\"><div class=\"name\">" + esc(host_of(l.origin)) + "</div><div class=\"desc\">" + esc(l.user.empty() ? "(no user name)" : l.user) +
+                " &middot; " + std::string(l.password.size(), '*').substr(0, 12) + "</div></div><div class=\"btns\"><a class=\"btn danger\" href=\"" +
+                esc(act("logins", "do=remove&origin=" + url_escape(l.origin) + "&user=" + url_escape(l.user))) + "\">Remove</a></div></div>";
+    body += "</div>";
+    const std::vector<std::string> never = logins::never_list();
+    if (!never.empty()) {
+        body += "<h2>Never offered for</h2><div class=\"card\">";
+        for (const std::string &origin : never)
+            body += "<div class=\"row\"><div class=\"what\"><div class=\"name\">" + esc(host_of(origin)) + "</div></div><div class=\"btns\"><a class=\"btn\" href=\"" +
+                    esc(act("logins", "do=unnever&origin=" + url_escape(origin))) + "\">Offer again</a></div></div>";
+        body += "</div>";
+    }
+    return page_html("logins", "Saved logins", body, notice, acted);
+}
+
+// --- The extension manager (v1.01): orbisweb://extensions ----------------------------------------------------------
+// The installed extensions (on/off, options, details, remove), the packages in the Downloads folder to install
+// (Chrome .crx, Opera .nex, Firefox .xpi, a .zip), a package's or a store page's address to install from, and the
+// stores. Its actions carry this run's token, as Settings' do.
+
+bool is_package_name(const std::string &name)
+{
+    std::string lower = name;
+    for (char &c : lower)
+        c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    for (const char *suffix : { ".crx", ".nex", ".xpi", ".zip" })
+        if (lower.size() > strlen(suffix) && lower.compare(lower.size() - strlen(suffix), strlen(suffix), suffix) == 0)
+            return true;
+    return false;
+}
+
+std::string extensions_html(const std::string &notice, bool acted, const std::string &open_id)
+{
+    std::string body = "<h1>Extensions</h1><p class=\"dim\">Chrome and Opera extensions (.crx, .nex), Firefox add-ons (.xpi) and "
+                       "unpacked ones zipped (.zip). Ad blocking without an extension: Settings &gt; Privacy.</p>";
+    const std::vector<Host::Extension> list = H.extensions ? H.extensions() : std::vector<Host::Extension>{};
+    body += "<h2>Installed (" + std::to_string(list.size()) + ")</h2><div class=\"card\">";
+    if (list.empty())
+        body += "<p class=\"dim\">None yet: install one from your Downloads below, or open a store.</p>";
+    for (const Host::Extension &e : list) {
+        const std::string letter = e.name.empty() ? "?" : std::string(1, static_cast<char>(toupper(static_cast<unsigned char>(e.name[0]))));
+        body += "<div class=\"row\"><div style=\"width:64px;height:64px;flex:none;border-radius:14px;background:#3c4043;display:flex;"
+                "align-items:center;justify-content:center;font-size:30px;font-weight:bold;overflow:hidden\">";
+        body += e.icon_url.empty() ? esc(letter) : "<img src=\"" + esc(e.icon_url) + "\" width=\"56\" height=\"56\" alt=\"" + esc(letter) + "\">";
+        body += "</div><div class=\"what\"><div class=\"name\">" + esc(e.name) + " <span class=\"dim\">" + esc(e.version) + "</span></div><div class=\"desc\">" +
+                esc(e.kind) + " &middot; Manifest V" + std::to_string(e.manifest_version) + (e.enabled ? "" : " &middot; off") + "</div>";
+        if (!e.description.empty())
+            body += "<div class=\"desc\">" + esc(e.description.substr(0, 220)) + "</div>";
+        if (!e.error.empty())
+            body += "<div class=\"desc\" style=\"color:#f28b82\">Not running: " + esc(e.error) + "</div>";
+        if (open_id == e.id) {
+            body += "<div class=\"desc\">Id: " + esc(e.id) + "<br>Asks for: ";
+            if (e.permissions.empty())
+                body += "nothing";
+            for (size_t i = 0; i < e.permissions.size(); i++)
+                body += (i ? ", " : "") + esc(e.permissions[i]);
+            body += "</div>";
+        }
+        body += "</div><div class=\"btns\"><a class=\"btn" + std::string(e.enabled ? " on" : "") + "\" href=\"" +
+                esc(act("extensions", std::string("do=") + (e.enabled ? "off" : "on") + "&id=" + url_escape(e.id))) + "\">" + (e.enabled ? "On" : "Off") + "</a>";
+        if (!e.options_url.empty())
+            body += "<a class=\"btn\" href=\"" + esc(e.options_url) + "\">Options</a>";
+        body += "<a class=\"btn\" href=\"orbisweb://extensions?details=" + esc(url_escape(e.id)) + "\">Details</a>";
+        body += "<a class=\"btn danger\" href=\"" + esc(act("extensions", "do=ask_remove&id=" + url_escape(e.id))) + "\">Remove</a></div></div>";
+    }
+    body += "</div>";
+
+    // packages in Downloads
+    const std::string folder = wisp_download_folder();
+    std::vector<std::pair<std::string, long long>> packages;
+    if (DIR *dir = opendir(folder.c_str())) {
+        while (dirent *d = readdir(dir)) {
+            const std::string name = d->d_name;
+            struct stat st {};
+            if (name[0] != '.' && is_package_name(name) && stat((folder + "/" + name).c_str(), &st) == 0 && S_ISREG(st.st_mode))
+                packages.push_back({name, static_cast<long long>(st.st_size)});
+        }
+        closedir(dir);
+    }
+    std::sort(packages.begin(), packages.end());
+    body += "<h2>In your Downloads</h2><div class=\"card\">";
+    if (packages.empty())
+        body += "<p class=\"dim\">No .crx, .nex, .xpi or .zip files in " + esc(folder) + ".</p>";
+    for (const auto &[name, size] : packages) {
+        std::string lower = name;
+        for (char &c : lower)
+            c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        const std::string kind = lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".xpi") == 0 ? "Firefox add-on"
+            : lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".zip") == 0 ? "Zip (if it holds an extension)" : "Chrome / Opera extension";
+        body += "<div class=\"row\"><div class=\"what\"><div class=\"name\">" + esc(name) + "</div><div class=\"desc\">" + kind + " &middot; " +
+                std::to_string((size + 1023) / 1024) + " KB</div></div><div class=\"btns\"><a class=\"btn on\" href=\"" +
+                esc(act("extensions", "do=install&file=" + url_escape(name))) + "\">Install</a></div></div>";
+    }
+    body += "</div>";
+
+    // from an address, and the stores
+    body += "<h2>From an address</h2><div class=\"card\"><form action=\"orbisweb://extensions\" method=\"get\" class=\"row\">"
+            "<input type=\"hidden\" name=\"do\" value=\"url\"><input type=\"hidden\" name=\"t\" value=\"" + esc(g_token) + "\">"
+            "<input name=\"u\" placeholder=\"A .crx / .xpi link, or a store page's address\" style=\"flex:1;font:inherit;padding:10px 16px;border-radius:12px;border:1px solid #5f6368;background:#202124;color:#e8eaed\">"
+            "<button class=\"btn on\" type=\"submit\">Install</button></form></div>";
+    body += "<h2>Stores</h2><div class=\"card\"><p class=\"desc\">Open an extension's page, then press <b>Add to OrbisWeb</b> on the toolbar.</p>"
+            "<div class=\"btns\" style=\"justify-content:flex-start;max-width:none;padding-bottom:16px\">"
+            "<a class=\"btn\" href=\"https://chromewebstore.google.com/category/extensions\">Chrome Web Store</a>"
+            "<a class=\"btn\" href=\"https://addons.mozilla.org/firefox/extensions/\">Firefox Add-ons</a>"
+            "<a class=\"btn\" href=\"https://addons.opera.com/extensions/\">Opera add-ons</a></div></div>";
+    return page_html("extensions", "Extensions", body, notice, acted);
+}
+
 bool serve(WebKitURISchemeRequest *request, const std::string &page, const std::string &query)
 {
-    if (page != "settings" && page != "history" && page != "bookmarks" && page != "cookies")
+    if (page == "newtab") {
+        finish(request, newtab_html());
+        return true;
+    }
+    if (page != "settings" && page != "history" && page != "bookmarks" && page != "cookies" && page != "logins" && page != "extensions")
         return false;
     const std::map<std::string, std::string> q = parse_query(query);
     const auto get = [&](const char *k) { const auto it = q.find(k); return it == q.end() ? std::string() : it->second; };
@@ -1110,6 +1333,56 @@ bool serve(WebKitURISchemeRequest *request, const std::string &page, const std::
             notice = notice_html("Removed from the history.");
         }
         finish(request, history_html(q, notice, acted));
+        return true;
+    }
+    if (page == "extensions") {
+        const auto name_of = [&](const std::string &id) {
+            if (H.extensions)
+                for (const Host::Extension &e : H.extensions())
+                    if (e.id == id)
+                        return e.name;
+            return id;
+        };
+        if ((what == "on" || what == "off") && H.extension_enable) {
+            H.extension_enable(get("id"), what == "on");
+            notice = notice_html(esc(name_of(get("id"))) + (what == "on" ? " is on." : " is off."));
+        } else if (what == "ask_remove") {
+            acted = false;
+            notice = notice_html("Remove " + esc(name_of(get("id"))) + " and its data? <a class=\"btn danger\" href=\"" +
+                                 esc(act("extensions", "do=remove&id=" + url_escape(get("id")))) + "\">Remove</a> <a class=\"btn\" href=\"orbisweb://extensions\">Cancel</a>", true);
+        } else if (what == "remove" && H.extension_remove) {
+            const std::string name = name_of(get("id"));
+            H.extension_remove(get("id"));
+            notice = notice_html(esc(name) + " is removed.");
+        } else if (what == "install" && H.extension_install) {
+            const std::string file = get("file");
+            if (file.empty() || file.find('/') != std::string::npos || file.find("..") != std::string::npos) {
+                notice = notice_html("That file can't be installed.", true);
+            } else {
+                const std::string error = H.extension_install(wisp_download_folder() + "/" + file);
+                notice = error.empty() ? notice_html(esc(file) + " is installed.") : notice_html(esc(file) + " could not be installed: " + esc(error), true);
+            }
+        } else if (what == "url" && H.extension_install_url) {
+            const std::string url = get("u");
+            if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+                notice = notice_html("Type an address starting with https://", true);
+            } else {
+                H.extension_install_url(url);
+                notice = notice_html("Getting it... it installs when the download is done (a message says so).");
+            }
+        }
+        finish(request, extensions_html(notice, acted, get("details")));
+        return true;
+    }
+    if (page == "logins") {
+        if (what == "remove") {
+            logins::remove(get("origin"), get("user"));
+            notice = notice_html("Removed.");
+        } else if (what == "unnever") {
+            logins::set_never(get("origin"), false);
+            notice = notice_html("OrbisWeb offers to keep logins for that site again.");
+        }
+        finish(request, logins_html(notice, acted));
         return true;
     }
     // bookmarks

@@ -749,6 +749,50 @@ with controller".
   (the PS4 gives one process the GPU: no GPU process). A project of its own: `docs/WEBGPU.md` (pages have
   it from v00.40, below).
 
+**The extension manager, and two v1.01 faults (v1.02).** User: "first create extension manager, also let it support both
+chrome and firefox extensions similar to the ones in the download folder" (uBlock Origin Lite .crx from the Chrome
+Web Store, uBlock Origin .xpi from Firefox's add-ons), and "I used picture in picture and it exited to main menu".
+- **Why uBlock never installed (GitHub issue #3)**: both packages hold an empty file (`web_accessible_resources/empty`);
+  the zip reader inflated it into no room, zlib answered Z_BUF_ERROR and the package was "damaged". Empty entries
+  are written without inflating now (package.cpp); a PC test (host clang, the real files) unpacks both: 933 and
+  672 files.
+- **orbisweb://extensions** (OPTIONS > Extensions, `chrome://extensions`): installed extensions with their icon, kind
+  (Firefox when the manifest has a gecko id, else Chrome), manifest version, error, On/Off, Options, Details (id,
+  permissions), Remove (asked); the Downloads folder's .crx / .nex / .xpi / .zip with Install; an address (a package
+  or a store page: `store_package`) downloaded and installed; the three stores.
+- **"Exited to the main menu" was Leave OrbisWeb**: ui.log shows "leaving (menu)" 8 s after picture in picture went
+  on. On its only tab PiP showed nothing, and the menu (19 rows since v1.01) wrapped from the first row up to
+  Leave OrbisWeb, which closes at once. Now PiP shows the previous tab (or a new one) so the corner appears, the
+  menu no longer wraps, and Leave needs a second press within 4 s.
+
+**Thirteen additions for the couch (v1.01).** User, after a helper's list of improvements: "do from 2 ~14" (the .pkg
+install from Files left out). Built, uploaded to .137, untested:
+- **Tabs**: the open tabs go to `run/session.tsv` (within 3 s of a change, and at Leave / Restart) and come back
+  asleep at the start (`restore_tabs`: after a crash or a menu restart, always, never; a restart writes "restart"
+  to `run/state`); Reopen closed tab (Ctrl+Shift+T, the menu) keeps the last 10 with WebKit's session state.
+- **Find in page** (the menu, Ctrl+F; F3 / Shift+F3, Ctrl+G; the D-pad's up/down while its bar is up; Circle or Esc
+  closes): WebKit's find controller, case-insensitive, wrapping, the matches counted.
+- **Per site** (`sites.tsv`): the zoom (Ctrl +/-/0, R3, a pinch) and the mobile layout (OPTIONS > Mobile layout: a
+  copy of the settings with an iPhone Safari user agent, `copy_settings`, applied as the site's page commits).
+- **New tabs** open `orbisweb://newtab` (`newtab_page`): a search box and tiles of the bookmarks and the most
+  visited addresses (pages.cpp `speed_dial`).
+- **Reader view**: a script in a world of its own picks the element whose paragraphs hold the most text, strips
+  scripts, styles, forms and handlers, and the tab loads it as dark large-type HTML (`load_html`, a CSP without
+  scripts) over the page's address: Back returns.
+- **Saved logins** (`ui/logins.cpp`, `orbisweb://logins`, `save_logins`): a script in the world "orbisweb-logins"
+  reports a sent password and asks for a fill when a page has a password field; the origin is always the tab's
+  own address. Kept scrambled with a per-console key: out of sight, not encrypted.
+- **Controller**: L3 the tab list, R3 zoom 100%, two fingers on the touch pad swipe back/forward and pinch zoom
+  (shell/input.cpp).
+- **Picture in picture** (the menu): the tab's view stays visible without the focus (`platform_set_visible`) and
+  its frame is drawn 512 px wide at the bottom right; a click shows the tab. **Sound from hidden tabs**
+  (`background_audio`): a tab playing sound, and the PiP tab, never sleep.
+- **Files** (a helper session's work in files.cpp): Large icons view with stb thumbnails on a thread (LRU 120 /
+  40 MB), a text editor (CRLF and BOM kept, save through a temp file and rename), SHA-256 and MD5 in Properties.
+- **Files from a PC** (`ui/upload_server.cpp`, `upload_server`, off by default): HTTP on port 8090, the Downloads
+  folder's files to take and an upload box (PUT /u/<name>, any size), one connection at a time, names with a
+  slash or ".." refused.
+
 **The final version, released (v1.00).** User: "release orbisweb to github", "do final version". v00.47 with:
 - **the hot-spot profiler off by default** (`profiler`, Settings → Diagnostics): it looks at every thread
   through signals, a cost every user's console paid for a developer's question;

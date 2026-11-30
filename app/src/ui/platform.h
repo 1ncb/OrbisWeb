@@ -37,6 +37,8 @@ void platform_show_picture(WPEView *view, std::vector<uint8_t> &&pixels, int wid
 void platform_set_content_size(WPEView *view, int width, int height);
 // The tab on show (active, focused, visible) or in the background
 void platform_set_active(WPEView *view, bool active);
+// (OrbisWeb v1.01) Shown without the focus: a page in picture in picture goes on drawing while another tab has it
+void platform_set_visible(WPEView *view, bool visible);
 // (v00.36) A view's toplevel out of fullscreen (WebKit then takes its page out of its own fullscreen)
 void platform_leave_fullscreen(WPEView *view);
 

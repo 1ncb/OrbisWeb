@@ -227,7 +227,10 @@ Unpacked unpack_package(const std::string &path, const std::string &folder)
             return result;
         }
         std::vector<unsigned char> content(plain);
-        if (method == 0) {
+        if (plain == 0) {
+            // an empty file (uBlock Origin's web_accessible_resources/empty): nothing to inflate. zlib, given no
+            // room for output, answered Z_BUF_ERROR and the whole package was refused as damaged (issue #3)
+        } else if (method == 0) {
             memcpy(content.data(), base + start, plain);
         } else if (method == 8) {
             z_stream z {};

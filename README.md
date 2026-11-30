@@ -58,6 +58,9 @@ a mouse, or plug in a USB keyboard and mouse and use it like a computer.
 - **Files**, a file manager for `/data` and USB drives: copy, move, rename and delete, open ZIP, RAR, 7z,
   tar and ISO archives as folders, and compress to ZIP or 7z.
 - A media player for video and music, and viewers for pictures, text and PDFs.
+- Files has a Large icons view with picture thumbnails, a text editor for `.ini`, `.json` and other text files
+  (USB keyboard, or one line at a time on the PS4's keyboard), and SHA-256 / MD5 in a file's Properties.
+- With **Files from a PC** on, any computer on your network sends files straight into Downloads from its browser.
 
 **Extensions and privacy**
 - Browser extensions from the Chrome Web Store, Opera add-ons and Firefox's AMO (**Add to OrbisWeb** on
@@ -103,7 +106,10 @@ version you're on.
 | OPTIONS | Open the menu |
 | L1 / R1 | Previous / next tab |
 | D-pad left / right | Back / forward |
-| D-pad up / down | Scroll a third of the screen |
+| D-pad up / down | Scroll a third of the screen (with the find bar up: previous / next match) |
+| L3 | The tab list (Cross shows a tab, Square closes it) |
+| R3 | Zoom back to 100% |
+| Two fingers on the touch pad | Swipe right: back, swipe left: forward; pinch: zoom (kept per site) |
 
 ### Games on web pages
 
@@ -146,13 +152,17 @@ side buttons for back and forward, Shift + wheel to scroll sideways and Ctrl + w
 
 | Row | What it does |
 |---|---|
-| New tab / Close tab | Open a tab, close this one |
+| New tab / Reopen closed tab / Close tab | Open a tab (your sites as tiles), bring back the last closed one (Ctrl+Shift+T), close this one |
 | Reload | Load the page again |
+| Find in page | Search the page (Ctrl+F; D-pad up/down or F3 steps, Circle closes) |
+| Reader view | The article alone, in large type (Circle goes back) |
+| Mobile layout | The site's phone layout, remembered for that site |
+| Picture in picture | Keep this page in a corner while you use other tabs (click it to come back) |
 | Full screen | Hide the toolbar (Circle or Esc brings it back) |
 | Add bookmark / Bookmarks / History | Keep the page, and find pages you kept or visited |
 | Downloads | The download manager |
 | Files | The file manager |
-| Extensions | Installed extensions: turn them on or off, open their options, remove them |
+| Extensions | The extension manager (`orbisweb://extensions`): installed ones (on/off, options, details, remove), the .crx / .xpi / .zip packages in your Downloads to install, a link or store page to install from, and the stores |
 | Settings | Everything below |
 | About OrbisWeb | Version, this console's drawing, JavaScript and memory, and what OrbisWeb is built on |
 | Restart OrbisWeb / Leave OrbisWeb | Start the browser again, or close it |
@@ -161,12 +171,12 @@ side buttons for back and forward, Shift + wheel to scroll sideways and Ctrl + w
 
 | Group | Highlights |
 |---|---|
-| General | Home page, search engine |
-| Privacy | Cookies, ad blocking (EasyList and EasyPrivacy), skipping YouTube's ads |
+| General | Home page, search engine, the tiles page for new tabs, opening the last tabs again (after a crash or restart, always, never) |
+| Privacy | Cookies, ad blocking (EasyList and EasyPrivacy), skipping YouTube's ads, saved logins (listed at `orbisweb://logins`) |
 | Pages and JavaScript | The JavaScript and WebAssembly JITs and their tiers, WebAssembly SIMD and threads, WebGL, WebGPU, autoplay, video quality cap, H.264-only video, service workers, memory for compiled code |
 | Drawing and memory | CPU + GPU or GPU drawing, canvases on the GPU, painting threads, when a hidden tab sleeps, the web process's heap, a memory meter |
 | Controller | Pointer size, the controller's name for pages |
-| Downloads | The download manager, connections per file, files at once, seeding finished torrents |
+| Downloads | The download manager, connections per file, files at once, seeding finished torrents, **Files from a PC** (a page at `http://<PS4 address>:8090` to send files into Downloads or take them) |
 | Player | Video decoding threads, playing the next file |
 | Diagnostics | Logs (page messages, memory, GPU, WebGPU, sound, failed loads), thread dumps of a page that stops answering, the hot-spot profiler, the remote Web Inspector |
 
@@ -177,6 +187,8 @@ Everything OrbisWeb creates sits in **`/data/Wisp/`** (Wisp is the project's wor
 - `Downloads/`: what you download
 - `settings.txt`: your settings
 - `bookmarks.tsv`, `history.tsv`: bookmarks and history
+- `sites.tsv`: each site's zoom and layout; `logins.tsv` (with `logins.key`): saved logins, scrambled, not encrypted
+- `run/session.tsv`: the open tabs, for opening them again
 - `extensions/`: installed extensions
 - `profile/`: the sites' cookies and storage
 - `aria2/`: the download manager's sessions and torrent state

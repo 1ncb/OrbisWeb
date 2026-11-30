@@ -23,6 +23,9 @@ enum Button : uint32_t {
     BTN_MOUSE_MIDDLE = 1 << 12,
     BTN_MOUSE_BACK = 1 << 13,      // the side buttons
     BTN_MOUSE_FORWARD = 1 << 14,
+    // (OrbisWeb v1.01) the sticks' buttons: L3 the tab list, R3 the zoom back to 100%
+    BTN_L3 = 1 << 15,
+    BTN_R3 = 1 << 16,
 };
 
 struct Input {
@@ -36,6 +39,10 @@ struct Input {
     float scroll_x = 0;         // columns (positive: right), from the wheel's tilt
     bool mouse = false;         // a mouse is connected (the pointer follows it)
     bool pad = false;           // a controller is connected
+    // (OrbisWeb v1.01) two fingers on the touch pad, once per gesture: a swipe (+1 right, -1 left) and a
+    // pinch (+1 apart, -1 together); the pointer stays still while two fingers are down
+    int swipe = 0;
+    int pinch = 0;
 };
 
 void input_open();

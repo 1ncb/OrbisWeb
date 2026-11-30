@@ -1568,6 +1568,15 @@ std::vector<Info> list()
             info.options_page = str(e->manifest, "options_page");
         else if (e->manifest.HasMember("options_ui"))
             info.options_page = str(e->manifest["options_ui"], "page");
+        info.kind = "Chrome";
+        for (const char *settings : { "browser_specific_settings", "applications" })
+            if (e->manifest.HasMember(settings) && e->manifest[settings].IsObject() && e->manifest[settings].HasMember("gecko"))
+                info.kind = "Firefox";
+        for (const char *key : { "permissions", "host_permissions", "optional_permissions" })
+            if (e->manifest.HasMember(key) && e->manifest[key].IsArray())
+                for (auto &p : e->manifest[key].GetArray())
+                    if (p.IsString())
+                        info.permissions.push_back(p.GetString());
         out.push_back(info);
     }
     return out;

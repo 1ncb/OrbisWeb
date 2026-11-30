@@ -5,10 +5,13 @@
 // Forward, Up, Refresh, the folder's parts, the search box), the pane of places, the list with its
 // header, the status bar. The browser draws the pointer. Copies, moves and deletes are fileops'
 // (a thread of their own, shell/fileops.cpp); names, the address and searches are typed on the PS4's
-// keyboard (Host::ask_text), or in place on a USB keyboard.
+// keyboard (Host::ask_text), or in place on a USB keyboard. The list shows as Details or as Large
+// icons (tiles, pictures' thumbnails decoded on a thread); text files open in an editor of its own;
+// Properties of a file adds its SHA-256 and MD5 (worked out on a thread).
 #include "files.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -20,6 +23,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -28,6 +32,9 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+
+#include <glib.h>       // GChecksum: Properties' SHA-256 and MD5
+#include <stb_image.h>  // pictures' thumbnails (implemented in shell/stb_impl.c)
 
 #include "../../common/wisp.h"
 #include "../shell/fileops.h"
@@ -184,7 +191,7 @@ std::string from_file_url(const std::string &url) {
 // --- icons (drawn, not pictures) -----------------------------------------------------------------
 
 enum class Icon { Search, Folder, Computer, Drive, Usb, File, Picture, Package, Music, Video, Download, Notepad,
-                  Back, Forward, Up, Refresh, Cut, Copy, Paste, Rename, Trash, Plus, Sort, Info, Chevron, Check };
+                  Back, Forward, Up, Refresh, Cut, Copy, Paste, Rename, Trash, Plus, Sort, Info, Chevron, Check, Tiles };
 
 void arc(Canvas &c, float cx, float cy, float r, float from, float to, float t, Color col) {
     const int steps = 24;
@@ -337,6 +344,11 @@ void draw_icon(Canvas &c, Icon icon, float cx, float cy, float s) {
     case Icon::Check:
         c.line(cx - s * 0.3f, cy, cx - s * 0.08f, cy + s * 0.24f, s * 0.11f, ACCENT_TEXT);
         c.line(cx - s * 0.08f, cy + s * 0.24f, cx + s * 0.32f, cy - s * 0.24f, s * 0.11f, ACCENT_TEXT);
+        break;
+    case Icon::Tiles:  // four squares: the view
+        for (int k = 0; k < 4; k++)
+            c.fill_round_rect(x + is * (12 + (k % 2) * 42) / 100, y + is * (12 + (k / 2) * 42) / 100, is * 34 / 100, is * 34 / 100,
+                              is * 6 / 100, TEXT);
         break;
     }
 }
@@ -760,7 +772,8 @@ struct Menu {
     std::string target;  // what it is for (a hit key)
 };
 
-enum class DialogKind { Message, Delete };
+// SaveChanges: the editor closed with changes: [Save] [Don't save] [Cancel]
+enum class DialogKind { Message, Delete, SaveChanges };
 
 struct Dialog {
     bool open = false;
@@ -772,7 +785,13 @@ struct Dialog {
     unsigned counting = 0;                  // the count it waits for (0: none)
     bool folder = false;                    // one folder (it's among the items counted), else several items
     std::string head, tail;
-    int buttons() const { return kind == DialogKind::Message ? 1 : 2; }
+    // Properties of one file: its checksums worked out on a thread (hash_file): the text is
+    // hash_base, then their lines ("Computing... N%" until they come)
+    unsigned hashing = 0;                   // the work it waits for (0: none)
+    int hash_shown = -1;                    // the percentage shown last
+    std::string hash_base;
+    bool wide = false;                      // wider (a SHA-256's 64 characters fit on a line)
+    int buttons() const { return kind == DialogKind::Message ? 1 : kind == DialogKind::SaveChanges ? 3 : 2; }
 };
 
 // Cut or Copy, for Paste
@@ -804,6 +823,21 @@ struct ArchiveJob {
     std::string base, folder, title, open;
     std::string then_go;             // the folder to show when it ended well (Extract All)
     std::string then_select;         // the entry to choose then (an archive just made)
+};
+
+// A text file in the editor (Files shows it instead of the list while it is open)
+struct Editor {
+    bool open = false;
+    std::string path;
+    std::vector<std::string> lines;  // without their endings (a file ending in one has an empty last line)
+    bool crlf = false;               // its lines end in \r\n (kept when saved), else \n
+    bool bom = false;                // it began with UTF-8's byte order mark (kept, not shown)
+    bool modified = false;
+    bool read_only = false;          // the app's own files, or one the app can't write
+    int line = 0;                    // the caret: a line, and a byte in it (at a character's start)
+    size_t col = 0;
+    float scroll = 0;                // the first line shown
+    int scroll_x = 0;                // pixels long lines are moved left by (the caret stays in view)
 };
 
 struct State {
@@ -840,6 +874,8 @@ struct State {
     double job_drawn = 0;                    // when a running job's progress was drawn last
     ArchiveJob archive_job;                  // the archive job running (archive_job_running), for its end
     bool archive_job_running = false;
+    bool large_icons = false;                // the view: Large icons (tiles), else Details (kept for the run)
+    Editor editor;                           // a text file being edited
 };
 
 State S;
@@ -953,7 +989,7 @@ struct CmdButton {
 const CmdButton FILES_CMDS[] = {{"new-folder", "New folder", Icon::Plus, 132}, {"", nullptr, Icon::File, 14},
                                 {"cut", nullptr, Icon::Cut, 46}, {"copy", nullptr, Icon::Copy, 46}, {"paste", nullptr, Icon::Paste, 46},
                                 {"rename", nullptr, Icon::Rename, 46}, {"delete", nullptr, Icon::Trash, 46}, {"", nullptr, Icon::File, 14},
-                                {"sort", "Sort", Icon::Sort, 96}, {"", nullptr, Icon::File, 14},
+                                {"sort", "Sort", Icon::Sort, 96}, {"view", "View", Icon::Tiles, 96}, {"", nullptr, Icon::File, 14},
                                 {"properties", "Properties", Icon::Info, 132}};
 constexpr int CMD_COUNT = static_cast<int>(sizeof FILES_CMDS / sizeof FILES_CMDS[0]);
 
@@ -978,12 +1014,44 @@ Rect files_nav_item(int i) {
     const int y = files_top() + 8 + i * NAV_ROW_H + (i > QUICK ? NAV_GAP : 0);
     return Rect{8, y, FILES_NAV_W - 16, NAV_ROW_H - 2};
 }
+// Large icons: a grid of tiles, a thumbnail or a big icon over the name (not at This PS4, whose places
+// keep their columns); Details: rows under the columns' header
+constexpr int TILE_W = 200, TILE_H = 190, THUMB_W = 180, THUMB_H = 130;
+bool grid_view() { return S.large_icons && !S.path.empty(); }
+
 Rect files_header() { return Rect{FILES_NAV_W, files_top(), S.w - FILES_NAV_W - 1, FILES_HEADER_H}; }
 Rect files_list() {
-    const int top = files_top() + FILES_HEADER_H;
+    const int top = files_top() + (grid_view() ? 0 : FILES_HEADER_H);
     return Rect{FILES_NAV_W, top, S.w - FILES_NAV_W - 1, files_bottom() - top};
 }
 int files_rows() { return std::max(1, files_list().h / ROW_H); }
+
+// The list's lines: rows (Details) or rows of tiles (Large icons); S.scroll counts these
+int grid_cols() { return std::max(1, (files_list().w - 16) / TILE_W); }
+int per_line() { return grid_view() ? grid_cols() : 1; }
+int line_h() { return grid_view() ? TILE_H : ROW_H; }
+int lines_shown() { return std::max(1, files_list().h / line_h()); }
+int lines_total() { return (static_cast<int>(S.entries.size()) + per_line() - 1) / per_line(); }
+int line_of(int i) { return i / per_line(); }
+// entry i's tile, where it is drawn (scrolled)
+Rect tile_rect(int i) {
+    const Rect l = files_list();
+    const int cols = grid_cols();
+    return Rect{l.x + 8 + (i % cols) * TILE_W, l.y + (i / cols - static_cast<int>(S.scroll)) * TILE_H + 4, TILE_W - 8, TILE_H - 8};
+}
+// the tile at (px, py), -1 for none (the gaps between them too)
+int tile_at(float px, float py) {
+    const Rect l = files_list();
+    if (!l.contains(px, py) || px < l.x + 8)
+        return -1;
+    const int col = static_cast<int>((px - l.x - 8) / TILE_W), cols = grid_cols();
+    if (col >= cols)
+        return -1;
+    const int i = (static_cast<int>((py - l.y) / TILE_H) + static_cast<int>(S.scroll)) * cols + col;
+    if (i < 0 || i >= static_cast<int>(S.entries.size()) || !tile_rect(i).contains(px, py))
+        return -1;
+    return i;
+}
 // the columns: Name, Date modified, Type, Size (This PS4: Type, then the free space)
 int files_column_x(int i) {
     const Rect l = files_list();
@@ -992,7 +1060,7 @@ int files_column_x(int i) {
 }
 
 void clamp_scroll() {
-    S.scroll = std::clamp(S.scroll, 0.f, static_cast<float>(std::max(0, static_cast<int>(S.entries.size()) - files_rows())));
+    S.scroll = std::clamp(S.scroll, 0.f, static_cast<float>(std::max(0, lines_total() - lines_shown())));
 }
 
 // --- the list and the selection --------------------------------------------------------------------
@@ -1038,11 +1106,11 @@ std::vector<std::string> chosen_paths() {  // in the list's order
 }
 
 void keep_in_view(int i) {
-    const int rows = files_rows();
-    if (i < S.scroll)
-        S.scroll = static_cast<float>(i);
-    else if (i >= S.scroll + rows)
-        S.scroll = static_cast<float>(i - rows + 1);
+    const int rows = lines_shown(), at = line_of(std::max(0, i));
+    if (at < S.scroll)
+        S.scroll = static_cast<float>(at);
+    else if (at >= S.scroll + rows)
+        S.scroll = static_cast<float>(at - rows + 1);
 }
 
 void choose_only(int i) {
@@ -1111,7 +1179,7 @@ void refresh(const std::string &select = std::string()) {
 
 // Virtual keys (Windows' VK_*, as shell/hwkeyboard.h gives them)
 enum : uint16_t {
-    VK_BACK = 0x08, VK_RETURN = 0x0d, VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12, VK_CAPITAL = 0x14, VK_ESCAPE = 0x1b,
+    VK_BACK = 0x08, VK_TAB = 0x09, VK_RETURN = 0x0d, VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12, VK_CAPITAL = 0x14, VK_ESCAPE = 0x1b,
     VK_SPACE = 0x20, VK_PRIOR = 0x21, VK_NEXT = 0x22, VK_END = 0x23, VK_HOME = 0x24, VK_LEFT = 0x25, VK_UP = 0x26,
     VK_RIGHT = 0x27, VK_DOWN = 0x28, VK_DELETE = 0x2e, VK_APPS = 0x5d, VK_F2 = 0x71, VK_F3 = 0x72, VK_F4 = 0x73, VK_F5 = 0x74,
     VK_LSHIFT = 0xa0, VK_RSHIFT = 0xa1, VK_LCONTROL = 0xa2, VK_RCONTROL = 0xa3, VK_LMENU = 0xa4, VK_RMENU = 0xa5,
@@ -1299,6 +1367,117 @@ void poll_count() {
     S.dirty = true;
 }
 
+// A file's SHA-256 and MD5 (Properties of one file), worked out with GLib's GChecksum on a thread of
+// their own, read 1 MiB at a time: the dialog shows how far it has got, then them. Closing the dialog
+// stops the thread (hash_wanted no longer its own).
+struct Hash {
+    unsigned serial = 0;
+    int percent = 0;
+    bool done = false;
+    std::string sha256, md5, error;
+};
+std::mutex hash_lock;
+Hash hash_now;                         // the newest work's progress, then its result (hash_lock)
+std::atomic<unsigned> hash_wanted{0};  // the work the dialog waits for (another, or 0: the thread stops)
+unsigned hash_serial = 0;
+
+unsigned hash_file(const std::string &path, long long size) {
+    const unsigned serial = ++hash_serial;
+    {
+        std::lock_guard<std::mutex> guard(hash_lock);
+        hash_now = Hash{};
+        hash_now.serial = serial;
+    }
+    hash_wanted = serial;
+    std::thread([path, size, serial] {
+        Hash out;
+        out.serial = serial;
+        out.done = true;
+        out.percent = 100;
+        FILE *f = std::fopen(path.c_str(), "rb");
+        if (!f) {
+            out.error = std::strerror(errno);
+            std::lock_guard<std::mutex> guard(hash_lock);
+            if (hash_now.serial == serial)
+                hash_now = out;
+            return;
+        }
+        GChecksum *sha = g_checksum_new(G_CHECKSUM_SHA256);
+        GChecksum *md5 = g_checksum_new(G_CHECKSUM_MD5);
+        std::vector<unsigned char> buffer(1 << 20);
+        long long done = 0;
+        bool stopped = false;
+        for (;;) {
+            if (hash_wanted.load() != serial) {
+                stopped = true;  // (the dialog closed)
+                break;
+            }
+            const size_t got = std::fread(buffer.data(), 1, buffer.size(), f);
+            if (got == 0)
+                break;
+            g_checksum_update(sha, buffer.data(), static_cast<gssize>(got));
+            g_checksum_update(md5, buffer.data(), static_cast<gssize>(got));
+            done += static_cast<long long>(got);
+            const int percent = size > 0 ? static_cast<int>(std::min(99ll, done * 100 / size)) : 0;
+            std::lock_guard<std::mutex> guard(hash_lock);
+            if (hash_now.serial == serial)
+                hash_now.percent = percent;
+        }
+        if (!stopped) {
+            if (std::ferror(f)) {
+                out.error = "it couldn't be read to its end";
+            } else {
+                out.sha256 = g_checksum_get_string(sha);
+                out.md5 = g_checksum_get_string(md5);
+            }
+        }
+        std::fclose(f);
+        g_checksum_free(sha);
+        g_checksum_free(md5);
+        if (stopped)
+            return;
+        std::lock_guard<std::mutex> guard(hash_lock);
+        if (hash_now.serial == serial)
+            hash_now = out;
+    }).detach();
+    return serial;
+}
+
+std::string hash_lines(const Hash &h) {
+    if (!h.done) {
+        const std::string computing = "Computing... " + std::to_string(h.percent) + "%";
+        return "\nSHA-256: " + computing + "\nMD5: " + computing;
+    }
+    if (!h.error.empty())
+        return "\nSHA-256: can't be worked out: " + h.error + "\nMD5: -";
+    return "\nSHA-256: " + h.sha256 + "\nMD5: " + h.md5;
+}
+
+// The checksums the dialog waits for: their progress, then them; a dialog closed stops the work
+void poll_hash() {
+    const unsigned wanted = hash_wanted.load();
+    if (!wanted)
+        return;
+    if (!S.visible || !S.dialog.open || S.dialog.hashing != wanted) {
+        hash_wanted = 0;
+        return;
+    }
+    Hash h;
+    {
+        std::lock_guard<std::mutex> guard(hash_lock);
+        h = hash_now;
+    }
+    if (h.serial != wanted || (!h.done && h.percent == S.dialog.hash_shown))
+        return;
+    S.dialog.hash_shown = h.percent;
+    S.dialog.text = S.dialog.hash_base + hash_lines(h);
+    if (h.done) {
+        S.dialog.hashing = 0;
+        hash_wanted = 0;
+    }
+    S.dirty = true;
+}
+
 std::string mode_text(mode_t m) {
     std::string s = S_ISDIR(m) ? "d" : "-";
     const char *rwx = "rwxrwxrwx";
@@ -1422,7 +1601,459 @@ void show_properties(const std::vector<std::string> &paths) {
         S.dialog.counting = count_sizes({path});
     } else {
         S.dialog.text = head + "\nSize: " + size_text(st.st_size) + " (" + std::to_string(static_cast<long long>(st.st_size)) + " bytes)" + tail;
+        if (S_ISREG(st.st_mode)) {  // (its checksums, worked out on a thread: poll_hash)
+            S.dialog.hash_base = S.dialog.text;
+            S.dialog.wide = true;
+            S.dialog.hash_shown = 0;
+            S.dialog.text = S.dialog.hash_base + hash_lines(Hash{});
+            S.dialog.hashing = hash_file(path, static_cast<long long>(st.st_size));
+        }
     }
+}
+
+// --- the text editor -------------------------------------------------------------------------------
+//
+// A text file opened (Cross twice, Open, Enter) shows in an editor in Files instead of the list: its
+// lines numbered, a caret, typed on a USB keyboard; with the controller a line is typed again whole on
+// the PS4's keyboard. Its line endings (\n or \r\n) and a UTF-8 byte order mark are kept. It is saved
+// into a file next to it, then renamed over it (a power cut leaves the old or the new one whole).
+// Files inside an archive, over EDIT_MAX or holding NUL bytes go to the browser as before.
+
+constexpr long long EDIT_MAX = 2ll << 20;
+constexpr int EDIT_PX = 16, EDIT_LINE_H = 26, EDIT_TOP_PAD = 6;
+constexpr const char *UTF8_BOM = "\xef\xbb\xbf";
+
+// The text's area: under the title bar, over the status bar
+Rect editor_area() { return Rect{1, TITLE_H, S.w - 2, files_bottom() - TITLE_H}; }
+int editor_rows() { return std::max(1, (editor_area().h - EDIT_TOP_PAD) / EDIT_LINE_H); }
+// the line numbers' column: as wide as the last number needs
+int editor_gutter() { return 28 + 10 * static_cast<int>(std::to_string(S.editor.lines.size()).size()); }
+int editor_text_x() { return editor_area().x + editor_gutter() + 10; }
+
+// Tabs shown as 4 spaces (the font has no tab)
+std::string expand_tabs(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (const char ch : s) {
+        if (ch == '\t')
+            out += "    ";
+        else
+            out += ch;
+    }
+    return out;
+}
+
+// Text's width where no canvas is at hand (the pointer's column, in input)
+int measure(std::string_view s, int px) {
+    static Canvas scratch(1, 1);
+    return scratch.text_width(s, px);
+}
+
+// The editor's caret at a character's start, inside its line
+void editor_fix_caret() {
+    Editor &ed = S.editor;
+    if (ed.lines.empty())
+        ed.lines.emplace_back();
+    ed.line = std::clamp(ed.line, 0, static_cast<int>(ed.lines.size()) - 1);
+    const std::string &l = ed.lines[ed.line];
+    ed.col = std::min(ed.col, l.size());
+    while (ed.col > 0 && ed.col < l.size() && (static_cast<unsigned char>(l[ed.col]) & 0xc0) == 0x80)
+        ed.col--;
+}
+
+void editor_clamp_scroll() {
+    const float most = static_cast<float>(std::max(0, static_cast<int>(S.editor.lines.size()) - editor_rows()));
+    S.editor.scroll = std::clamp(S.editor.scroll, 0.f, most);
+}
+
+// The caret's line scrolled into view
+void editor_keep_caret() {
+    Editor &ed = S.editor;
+    editor_fix_caret();
+    const int rows = editor_rows();
+    if (ed.line < ed.scroll)
+        ed.scroll = static_cast<float>(ed.line);
+    else if (ed.line >= ed.scroll + rows)
+        ed.scroll = static_cast<float>(ed.line - rows + 1);
+    editor_clamp_scroll();
+    S.dirty = true;
+}
+
+// The pointer onto the caret's line (moved by the D-pad): Cross then types that line
+void point_at_caret() {
+    const Rect a = editor_area();
+    const float y = a.y + EDIT_TOP_PAD + (S.editor.line - static_cast<int>(S.editor.scroll)) * EDIT_LINE_H + EDIT_LINE_H / 2.f;
+    float x = S.px;
+    if (x < editor_text_x() || x > a.x + a.w - 20)
+        x = editor_text_x() + 120.f;
+    warp(x, y);
+}
+
+// Whether it may change (else the user is told why not)
+bool editor_can_change() {
+    if (!S.editor.read_only)
+        return true;
+    toast(read_only(S.editor.path) ? "The app's own files can't change" : "This file can't be written: it is read-only here");
+    return false;
+}
+
+// path opened in the editor; false when it isn't for it (too big, not text, unreadable): the browser's then
+bool open_editor(const std::string &path) {
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size >= EDIT_MAX)
+        return false;
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f)
+        return false;
+    std::string data(static_cast<size_t>(st.st_size), '\0');
+    const size_t got = data.empty() ? 0 : std::fread(&data[0], 1, data.size(), f);
+    std::fclose(f);
+    data.resize(got);
+    if (data.find('\0') != std::string::npos)
+        return false;  // (not text after all)
+    Editor ed;
+    ed.open = true;
+    ed.path = path;
+    if (data.rfind(UTF8_BOM, 0) == 0) {
+        ed.bom = true;
+        data.erase(0, 3);
+    }
+    const size_t first_nl = data.find('\n');
+    ed.crlf = first_nl != std::string::npos && first_nl > 0 && data[first_nl - 1] == '\r';
+    size_t start = 0;
+    for (;;) {
+        const size_t end = data.find('\n', start);
+        std::string piece = data.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (ed.crlf && !piece.empty() && piece.back() == '\r')
+            piece.pop_back();
+        ed.lines.push_back(std::move(piece));
+        if (end == std::string::npos)
+            break;
+        start = end + 1;
+    }
+    ed.read_only = read_only(path) || access(path.c_str(), W_OK) != 0;
+    S.editor = std::move(ed);
+    S.menu.open = false;
+    S.address.active = S.search.active = false;
+    S.dragged = DraggedFiles{};
+    S.banding = false;
+    S.dirty = true;
+    wisp_log("files: editing %s (%zu lines%s)", path.c_str(), S.editor.lines.size(), S.editor.crlf ? ", CRLF" : "");
+    return true;
+}
+
+// Saved: into a file next to it, then renamed over it. False (and the user told why) when it failed.
+bool save_editor() {
+    Editor &ed = S.editor;
+    if (!ed.open)
+        return false;
+    if (ed.read_only) {
+        show_message("Save", read_only(ed.path) ? "The app's own files can't change." : "This file can't be written: it is read-only here.");
+        return false;
+    }
+    std::string data = ed.bom ? UTF8_BOM : "";
+    const char *eol = ed.crlf ? "\r\n" : "\n";
+    for (size_t i = 0; i < ed.lines.size(); i++) {
+        if (i)
+            data += eol;
+        data += ed.lines[i];
+    }
+    const std::string temp = join(folder_of(ed.path), "." + base_name(ed.path) + ".wisp-save");
+    FILE *f = std::fopen(temp.c_str(), "wb");
+    if (!f) {
+        show_message("Save", "It can't be saved: " + std::string(std::strerror(errno)));
+        return false;
+    }
+    bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    ok = std::fflush(f) == 0 && ok;
+    if (ok)
+        fsync(fileno(f));
+    int error = ok ? 0 : errno;
+    if (std::fclose(f) != 0 && ok) {
+        ok = false;
+        error = errno;
+    }
+    if (ok) {
+        struct stat st{};
+        if (stat(ed.path.c_str(), &st) == 0)
+            chmod(temp.c_str(), st.st_mode & 07777);  // (the same permissions; some drives have none)
+        if (rename(temp.c_str(), ed.path.c_str()) != 0) {
+            ok = false;
+            error = errno;
+        }
+    }
+    if (!ok) {
+        unlink(temp.c_str());
+        show_message("Save", "It can't be saved: " + std::string(std::strerror(error ? error : EIO)));
+        return false;
+    }
+    ed.modified = false;
+    S.dirty = true;
+    toast("Saved " + base_name(ed.path));
+    return true;
+}
+
+// The editor closed (what it held let go); the list shows the file again, chosen
+void close_editor_now() {
+    const std::string path = S.editor.path;
+    S.editor = Editor{};
+    S.menu.open = false;
+    S.dirty = true;
+    if (S.visible && !path.empty() && folder_of(path) == S.path)
+        refresh(path);
+}
+
+// Close asked for: with changes, Save / Don't save / Cancel first
+void ask_close_editor() {
+    if (!S.editor.modified) {
+        close_editor_now();
+        return;
+    }
+    show_message("Save changes?", "Do you want to save the changes to " + base_name(S.editor.path) + "?");
+    S.dialog.kind = DialogKind::SaveChanges;
+}
+
+// Typing: text (no line breaks) at the caret
+void editor_insert(const std::string &text) {
+    if (text.empty() || !editor_can_change())
+        return;
+    Editor &ed = S.editor;
+    editor_fix_caret();
+    ed.lines[ed.line].insert(ed.col, text);
+    ed.col += text.size();
+    ed.modified = true;
+}
+
+// Enter: the line split at the caret (the new line gets the same indentation)
+void editor_newline() {
+    if (!editor_can_change())
+        return;
+    Editor &ed = S.editor;
+    editor_fix_caret();
+    std::string &l = ed.lines[ed.line];
+    size_t indent = 0;
+    while (indent < l.size() && indent < ed.col && (l[indent] == ' ' || l[indent] == '\t'))
+        indent++;
+    std::string rest = l.substr(0, indent) + l.substr(ed.col);
+    l.erase(ed.col);
+    ed.lines.insert(ed.lines.begin() + ed.line + 1, std::move(rest));
+    ed.line++;
+    ed.col = indent;
+    ed.modified = true;
+}
+
+void editor_backspace() {
+    if (!editor_can_change())
+        return;
+    Editor &ed = S.editor;
+    editor_fix_caret();
+    if (ed.col > 0) {
+        std::string &l = ed.lines[ed.line];
+        const size_t p = prev_char(l, ed.col);
+        l.erase(p, ed.col - p);
+        ed.col = p;
+    } else if (ed.line > 0) {  // (joined to the line before)
+        const size_t at = ed.lines[ed.line - 1].size();
+        ed.lines[ed.line - 1] += ed.lines[ed.line];
+        ed.lines.erase(ed.lines.begin() + ed.line);
+        ed.line--;
+        ed.col = at;
+    } else {
+        return;
+    }
+    ed.modified = true;
+}
+
+void editor_delete() {
+    if (!editor_can_change())
+        return;
+    Editor &ed = S.editor;
+    editor_fix_caret();
+    std::string &l = ed.lines[ed.line];
+    if (ed.col < l.size()) {
+        l.erase(ed.col, next_char(l, ed.col) - ed.col);
+    } else if (ed.line + 1 < static_cast<int>(ed.lines.size())) {  // (the next line joined to it)
+        l += ed.lines[ed.line + 1];
+        ed.lines.erase(ed.lines.begin() + ed.line + 1);
+    } else {
+        return;
+    }
+    ed.modified = true;
+}
+
+// Line n typed again on the PS4's keyboard (several lines typed become several lines)
+void ask_line(int n) {
+    if (n < 0 || n >= static_cast<int>(S.editor.lines.size()) || !editor_can_change())
+        return;
+    S.editor.line = n;
+    editor_keep_caret();
+    const std::string path = S.editor.path;
+    ask("Line " + std::to_string(n + 1), S.editor.lines[n], [path, n](const std::string &text) {
+        Editor &ed = S.editor;
+        if (!ed.open || ed.path != path || n >= static_cast<int>(ed.lines.size()))
+            return;  // (the editor closed meanwhile)
+        std::vector<std::string> typed;
+        size_t start = 0;
+        for (;;) {
+            const size_t end = text.find('\n', start);
+            std::string piece = text.substr(start, end == std::string::npos ? std::string::npos : end - start);
+            if (!piece.empty() && piece.back() == '\r')
+                piece.pop_back();
+            typed.push_back(std::move(piece));
+            if (end == std::string::npos)
+                break;
+            start = end + 1;
+        }
+        if (typed.size() == 1 && typed[0] == ed.lines[n])
+            return;  // (unchanged)
+        ed.lines[n] = typed[0];
+        ed.lines.insert(ed.lines.begin() + n + 1, typed.begin() + 1, typed.end());
+        ed.line = n + static_cast<int>(typed.size()) - 1;
+        ed.col = ed.lines[ed.line].size();
+        ed.modified = true;
+        editor_keep_caret();
+    });
+}
+
+// The editor's menu's commands (Square): Save, Insert line below, Delete line, Close
+void editor_command(const std::string &cmd) {
+    Editor &ed = S.editor;
+    if (!ed.open)
+        return;
+    editor_fix_caret();
+    if (cmd == "ed-save") {
+        save_editor();
+    } else if (cmd == "ed-insert") {
+        if (!editor_can_change())
+            return;
+        ed.lines.insert(ed.lines.begin() + ed.line + 1, std::string());
+        ed.line++;
+        ed.col = 0;
+        ed.modified = true;
+        editor_keep_caret();
+        if (!shell::hwkeyboard_connected())
+            ask_line(ed.line);  // (typed at once on the PS4's keyboard)
+    } else if (cmd == "ed-delete") {
+        if (!editor_can_change())
+            return;
+        if (ed.lines.size() == 1)
+            ed.lines[0].clear();
+        else
+            ed.lines.erase(ed.lines.begin() + ed.line);
+        ed.col = 0;
+        ed.modified = true;
+        editor_keep_caret();
+    } else if (cmd == "ed-close") {
+        ask_close_editor();
+    }
+    S.dirty = true;
+}
+
+// A key of a USB keyboard in the editor
+void editor_key(const KeyEvent &k) {
+    Editor &ed = S.editor;
+    editor_fix_caret();
+    const int last = static_cast<int>(ed.lines.size()) - 1;
+    if (S.key_ctrl) {
+        if (k.vkey == 'S')
+            save_editor();
+        else if (k.vkey == 'W')
+            ask_close_editor();
+        else if (k.vkey == VK_HOME)
+            ed.line = 0, ed.col = 0;
+        else if (k.vkey == VK_END)
+            ed.line = last, ed.col = ed.lines[last].size();
+        if (S.editor.open)
+            editor_keep_caret();
+        return;
+    }
+    if (S.key_alt) {
+        if (k.vkey == VK_F4)
+            ask_close_editor();
+        return;
+    }
+    switch (k.vkey) {
+    case VK_ESCAPE: ask_close_editor(); return;
+    case VK_LEFT:
+        if (ed.col > 0)
+            ed.col = prev_char(ed.lines[ed.line], ed.col);
+        else if (ed.line > 0)
+            ed.line--, ed.col = ed.lines[ed.line].size();
+        break;
+    case VK_RIGHT:
+        if (ed.col < ed.lines[ed.line].size())
+            ed.col = next_char(ed.lines[ed.line], ed.col);
+        else if (ed.line < last)
+            ed.line++, ed.col = 0;
+        break;
+    case VK_UP: ed.line = std::max(0, ed.line - 1); break;
+    case VK_DOWN: ed.line = std::min(last, ed.line + 1); break;
+    case VK_PRIOR: ed.line = std::max(0, ed.line - editor_rows()); break;
+    case VK_NEXT: ed.line = std::min(last, ed.line + editor_rows()); break;
+    case VK_HOME: ed.col = 0; break;
+    case VK_END: ed.col = ed.lines[ed.line].size(); break;
+    case VK_RETURN: editor_newline(); break;
+    case VK_BACK: editor_backspace(); break;
+    case VK_DELETE: editor_delete(); break;
+    case VK_TAB: editor_insert("\t"); break;
+    default:
+        if (const char ch = key_char(k.vkey, S.key_shift))
+            editor_insert(std::string(1, ch));
+        break;
+    }
+    editor_keep_caret();
+}
+
+// What's at (px, py) in the editor, as a key: its Close, a line ("ed-line<n>"), the rest
+std::string editor_hit(float px, float py) {
+    if (close_button().contains(px, py))
+        return "ed-close";
+    if (py < TITLE_H)
+        return "title";
+    const Rect a = editor_area();
+    if (a.contains(px, py)) {
+        const float row = (py - a.y - EDIT_TOP_PAD) / EDIT_LINE_H;
+        const int n = row < 0 ? -1 : static_cast<int>(row) + static_cast<int>(S.editor.scroll);
+        if (n >= 0 && n < static_cast<int>(S.editor.lines.size()) && static_cast<int>(row) < editor_rows())
+            return "ed-line" + std::to_string(n);
+        return "editor";
+    }
+    return "body";
+}
+
+// The byte in line n nearest to x pixels from the text's left (a click puts the caret there)
+size_t editor_col_at(int n, float x) {
+    const std::string &l = S.editor.lines[n];
+    size_t at = 0;
+    int width = 0;
+    while (at < l.size() && at < 4096) {
+        const size_t next = next_char(l, at);
+        const int w = measure(expand_tabs(std::string_view(l).substr(at, next - at)), EDIT_PX);
+        if (width + w / 2 > x)
+            break;
+        width += w;
+        at = next;
+    }
+    return at;
+}
+
+// A click in the editor: Close; on a line, the caret there (with a USB keyboard), else (or a click
+// twice) that line typed on the PS4's keyboard
+void editor_click(const std::string &key, bool twice, float px) {
+    if (key == "ed-close") {
+        ask_close_editor();
+        return;
+    }
+    if (key.rfind("ed-line", 0) != 0)
+        return;
+    const int n = number_after(key, "ed-line");
+    if (n < 0 || n >= static_cast<int>(S.editor.lines.size()))
+        return;
+    S.editor.line = n;
+    S.editor.col = editor_col_at(n, px - editor_text_x() + S.editor.scroll_x);
+    editor_keep_caret();
+    if (!shell::hwkeyboard_connected() || twice)
+        ask_line(n);
 }
 
 // --- commands --------------------------------------------------------------------------------------
@@ -1830,6 +2461,9 @@ void open_entry(Entry e) {
         navigate(e.path);
         return;
     }
+    // a text file: the editor (one too big or not text after all: the browser, as before)
+    if (is_text_name(e.name) && e.size >= 0 && e.size < EDIT_MAX && open_editor(e.path))
+        return;
     if (browser.open_file)
         browser.open_file(e.path);
 }
@@ -1901,9 +2535,19 @@ bool command_enabled(const std::string &key) {
         return S.chosen.size() == 1 && !place && !ro && !bin;
     if (key == "paste")
         return !S.clipboard.paths.empty() && !place && !ro && !bin;
-    if (key == "sort")
+    if (key == "sort" || key == "view")
         return !place;
     return true;
+}
+
+// Details <-> Large icons (the chosen entry kept in view)
+void toggle_view() {
+    S.large_icons = !S.large_icons;
+    S.scroll = 0;
+    if (S.cursor >= 0 && S.cursor < static_cast<int>(S.entries.size()))
+        keep_in_view(S.cursor);
+    clamp_scroll();
+    toast(S.large_icons ? "View: Large icons" : "View: Details");
 }
 
 void files_command(const std::string &cmd, int row = -1) {
@@ -1914,6 +2558,14 @@ void files_command(const std::string &cmd, int row = -1) {
     if (cmd == "open") {
         if (e)
             open_entry(*e);
+    } else if (cmd == "open-browser") {  // (a text file: the browser, not the editor)
+        if (e && !e->dir && browser.open_file) {
+            const std::string path = e->path;  // (the browser may change Files)
+            browser.open_file(path);
+        }
+    } else if (cmd == "view") {
+        if (!place)
+            toggle_view();
     } else if (cmd == "cut" || cmd == "copy" || cmd == "rename" || cmd == "delete" || cmd == "delete-for-good" || cmd == "paste" ||
                cmd == "new-folder" || cmd == "new-text") {
         if (place)
@@ -2141,7 +2793,16 @@ void open_menu(const std::string &target, float px, float py) {
                                  (S.path == RECYCLE ? bin_sorts : sorts)[i],
                              "sort" + std::to_string(i), !place});
     };
-    if (target == "close" || target == "title") {
+    const char *const view_label = S.large_icons ? "View: Details" : "View: Large icons";
+    if (S.editor.open) {  // the editor's own, wherever the pointer is
+        const bool can = !S.editor.read_only;
+        items.push_back({"Save", "ed-save", can});
+        sep();
+        items.push_back({"Insert line below", "ed-insert", can});
+        items.push_back({"Delete line", "ed-delete", can});
+        sep();
+        items.push_back({"Close", "ed-close"});
+    } else if (target == "close" || target == "title") {
         items.push_back({"Close Files", "close"});
     } else if (target == "menusort") {
         sort_items("");
@@ -2167,6 +2828,8 @@ void open_menu(const std::string &target, float px, float py) {
         const bool an_archive = !e.dir && !many && !in_arch && archive::available() && archive::is_archive_name(e.name);
         if (!many)
             items.push_back({"Open", "open"});
+        if (!many && !e.dir && !in_arch && is_text_name(e.name))  // (Open edits it in Files)
+            items.push_back({"Open in browser", "open-browser"});
         if (an_archive) {
             items.push_back({"Extract All", "extract-all", !ro});
             items.push_back({"Extract here", "extract-here", !ro});
@@ -2194,6 +2857,7 @@ void open_menu(const std::string &target, float px, float py) {
         items.push_back({"Properties", "properties"});
     } else if (S.path == RECYCLE) {  // the Recycle Bin's own
         sort_items("Sort by ");
+        items.push_back({view_label, "view"});
         items.push_back({"Refresh", "refresh"});
         sep();
         items.push_back({"Restore all items", "restore-all", !S.entries.empty()});
@@ -2202,6 +2866,8 @@ void open_menu(const std::string &target, float px, float py) {
         items.push_back({"Select all", "select-all"});
     } else {  // the folder's own (empty space, the bars)
         sort_items("Sort by ");
+        if (!place)
+            items.push_back({view_label, "view"});
         items.push_back({"Refresh", "refresh"});
         std::string archive_file, inside;
         if (in_archive(S.path, archive_file, inside)) {
@@ -2241,6 +2907,10 @@ void menu_action(const std::string &action) {
         close_files();
         return;
     }
+    if (action.rfind("ed-", 0) == 0) {
+        editor_command(action);
+        return;
+    }
     const bool row_part = target.rfind("row", 0) == 0 || target.rfind("check", 0) == 0;
     files_command(action, row_part ? number_after(target, target[0] == 'r' ? "row" : "check") : -1);
 }
@@ -2251,11 +2921,12 @@ void menu_action(const std::string &action) {
 int dialog_lines() { return 1 + static_cast<int>(std::count(S.dialog.text.begin(), S.dialog.text.end(), '\n')); }
 Rect dialog_rect() {
     const int h = 200 + 26 * std::max(0, dialog_lines() - 1) + (S.dialog.text.size() > 60 && dialog_lines() == 1 ? 22 : 0);
-    return Rect{S.w / 2 - 300, S.h / 2 - h / 2, 600, h};
+    const int w = S.dialog.wide ? std::min(820, std::max(600, S.w - 40)) : 600;
+    return Rect{S.w / 2 - w / 2, S.h / 2 - h / 2, w, h};
 }
 Rect dialog_button(int i) {
     const Rect d = dialog_rect();
-    const int n = S.dialog.buttons(), bw = (540 - (n - 1) * 16) / n;
+    const int n = S.dialog.buttons(), bw = (d.w - 60 - (n - 1) * 16) / n;
     return Rect{d.x + 30 + i * (bw + 16), d.y + d.h - 64, bw, 44};
 }
 
@@ -2312,13 +2983,20 @@ std::string files_hit(float px, float py) {
         if (r.contains(px, py))
             return "nav" + std::to_string(i);
     }
-    if (files_header().contains(px, py)) {
+    if (!grid_view() && files_header().contains(px, py)) {
         for (int i = 3; i > 0; i--)
             if (px >= files_column_x(i) - 10)
                 return "col" + std::to_string(i);
         return "col0";
     }
     const Rect list = files_list();
+    if (list.contains(px, py) && grid_view()) {  // a tile (its check box at its top left), else empty space
+        const int i = tile_at(px, py);
+        if (i < 0)
+            return "list";
+        const Rect r = tile_rect(i);
+        return (px < r.x + 34 && py < r.y + 34 ? "check" : "row") + std::to_string(i);
+    }
     if (list.contains(px, py)) {
         const int row = static_cast<int>((py - list.y) / ROW_H) + static_cast<int>(S.scroll);
         if (row < static_cast<int>(S.entries.size()))
@@ -2346,6 +3024,11 @@ std::string hit(float px, float py) {
     }
     if (px < 0 || py < 0 || px >= S.w || py >= S.h)
         return {};
+    if (S.editor.open) {
+        if (shell::job_status().running && job_card().contains(px, py))  // (a job's card over the editor)
+            return job_cancel_rect().contains(px, py) ? "job-cancel" : "job";
+        return editor_hit(px, py);
+    }
     return files_hit(px, py);
 }
 
@@ -2353,12 +3036,19 @@ void dialog_click(int i) {
     const Dialog d = S.dialog;
     S.dialog.open = false;
     S.dialog.counting = 0;
+    S.dialog.hashing = 0;
     S.dirty = true;
     if (i == 0 && d.kind == DialogKind::Delete) {
         if (!shell::job_delete(d.paths))
             show_message("Delete", "Wait for the copy that is running to finish.");
         else
             S.job_drawn = 0;
+    }
+    if (d.kind == DialogKind::SaveChanges) {  // Save, Don't save, Cancel
+        if (i == 0 && save_editor())
+            close_editor_now();
+        else if (i == 1)
+            close_editor_now();
     }
 }
 
@@ -2455,7 +3145,7 @@ void files_click(const std::string &part, bool twice, float px, float py) {
         const Rect list = files_list();
         S.banding = true;
         S.band_x = px;
-        S.band_y = (py - list.y) / ROW_H + S.scroll;
+        S.band_y = (py - list.y) / line_h() + static_cast<int>(S.scroll);
     }
 }
 
@@ -2478,6 +3168,13 @@ void click(const std::string &key, bool twice, float px, float py) {
         return;
     if (key == "outside-menu") {
         S.menu.open = false;  // (a click away from a menu only closes it, as on Windows)
+        return;
+    }
+    if (S.editor.open) {
+        if (key == "job-cancel")
+            shell::job_cancel();
+        else if (key != "job")
+            editor_click(key, twice, px);
         return;
     }
     if (key == "close") {
@@ -2512,6 +3209,11 @@ void step_dialog() {
 
 // The pointer onto entry i (moved there by the D-pad): Cross then acts on it
 void point_at_row(int i) {
+    if (grid_view()) {  // (the tile's middle)
+        const Rect r = tile_rect(i);
+        warp(r.x + r.w / 2.f, r.y + r.h / 2.f);
+        return;
+    }
     const Rect list = files_list();
     const float y = list.y + (i - static_cast<int>(S.scroll)) * ROW_H + ROW_H / 2.f;
     float x = S.px;
@@ -2605,11 +3307,21 @@ void files_key(const KeyEvent &k) {
         case VK_SPACE: choose_toggle(S.cursor); return;
         }
     }
+    // (Large icons: up and down go a row of tiles, left and right one tile)
+    const int step = per_line();
     switch (k.vkey) {
-    case VK_UP: go(S.cursor < 0 ? 0 : S.cursor - 1); return;
-    case VK_DOWN: go(S.cursor < 0 ? 0 : S.cursor + 1); return;
-    case VK_PRIOR: go(S.cursor - files_rows()); return;
-    case VK_NEXT: go(S.cursor + files_rows()); return;
+    case VK_UP: go(S.cursor < 0 ? 0 : S.cursor - step); return;
+    case VK_DOWN: go(S.cursor < 0 ? 0 : S.cursor + step); return;
+    case VK_LEFT:
+        if (grid_view())
+            go(S.cursor < 0 ? 0 : S.cursor - 1);
+        return;
+    case VK_RIGHT:
+        if (grid_view())
+            go(S.cursor < 0 ? 0 : S.cursor + 1);
+        return;
+    case VK_PRIOR: go(S.cursor - lines_shown() * step); return;
+    case VK_NEXT: go(S.cursor + lines_shown() * step); return;
     case VK_HOME: go(0); return;
     case VK_END: go(n - 1); return;
     case VK_RETURN:
@@ -2625,8 +3337,13 @@ void files_key(const KeyEvent &k) {
     case VK_APPS: {  // the menu key: the entry's menu, by it
         const Rect list = files_list();
         const int row = S.cursor;
-        const float y = row >= 0 ? list.y + (row - static_cast<int>(S.scroll)) * ROW_H + ROW_H : list.y + 20.f;
-        open_menu(row >= 0 ? "row" + std::to_string(row) : std::string("list"), static_cast<float>(list.x + 80), y);
+        float x = static_cast<float>(list.x + 80), y = row >= 0 ? list.y + (row - static_cast<int>(S.scroll)) * ROW_H + ROW_H : list.y + 20.f;
+        if (row >= 0 && grid_view()) {
+            const Rect r = tile_rect(row);
+            x = r.x + r.w / 2.f;
+            y = r.y + r.h - 20.f;
+        }
+        open_menu(row >= 0 ? "row" + std::to_string(row) : std::string("list"), x, y);
         return;
     }
     }
@@ -2666,6 +3383,16 @@ void key(const KeyEvent &k) {
             click(target, false, S.px, S.py);
         } else if (k.vkey == VK_UP || k.vkey == VK_DOWN) {
             step_menu(k.vkey == VK_DOWN ? 1 : -1);
+        }
+        return;
+    }
+    if (S.editor.open) {
+        if (k.vkey == VK_APPS) {  // the menu key: the editor's menu, by the caret's line
+            const Rect a = editor_area();
+            open_menu("editor", static_cast<float>(editor_text_x() + 40),
+                      a.y + EDIT_TOP_PAD + (S.editor.line - static_cast<int>(S.editor.scroll) + 1) * static_cast<float>(EDIT_LINE_H));
+        } else {
+            editor_key(k);
         }
         return;
     }
@@ -2736,6 +3463,146 @@ void archive_list_came() {
         });
 }
 
+// --- Large icons' thumbnails -------------------------------------------------------------------------
+//
+// Pictures' thumbnails, decoded with stb_image on a thread of their own (one picture at a time: a big
+// one takes a lot of memory while it is decoded) and shrunk to fit THUMB_W x THUMB_H (each pixel the
+// average of those it covers). The tiles drawn ask for the ones they lack (the newest list replaces
+// the last: what scrolled away isn't decoded); the thread hands each back under thumb_lock, and the UI
+// thread moves them into its own cache (poll_thumbs) and draws them from there. Kept by path and date
+// modified; past THUMB_MAX_COUNT or THUMB_MAX_BYTES the least recently drawn go.
+
+constexpr long long THUMB_MAX_FILE = 40ll << 20;         // bigger pictures keep their icon
+constexpr long long THUMB_MAX_PIXELS = 40ll * 1000 * 1000;  // (decoded: 4 bytes each)
+constexpr size_t THUMB_MAX_COUNT = 120, THUMB_MAX_BYTES = 40u << 20;
+
+struct Thumb {
+    Image image;                  // empty: it couldn't be decoded (its icon stays)
+    unsigned long long used = 0;  // when it was drawn last (thumb_clock)
+};
+std::map<std::string, Thumb> thumbs;  // the UI thread's own
+size_t thumb_bytes = 0;
+unsigned long long thumb_clock = 0;
+
+struct ThumbJob {
+    std::string key, path;
+};
+std::mutex thumb_lock;
+std::vector<ThumbJob> thumb_wanted;                     // what to decode next, first first (thumb_lock)
+std::vector<std::pair<std::string, Image>> thumb_made;  // decoded, for poll_thumbs (thumb_lock)
+std::string thumb_busy;                                 // the one being decoded (thumb_lock)
+bool thumb_running = false;                             // the thread is up (thumb_lock)
+
+bool has_thumb(const Entry &e) {
+    if (e.dir || e.size < 0 || e.size >= THUMB_MAX_FILE)
+        return false;
+    static const char *const exts[] = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tga"};
+    return std::any_of(std::begin(exts), std::end(exts), [&](const char *x) { return ends_with(e.name, x); });
+}
+
+std::string thumb_key(const Entry &e) { return e.path + "\n" + std::to_string(static_cast<long long>(e.modified)); }
+
+// A picture decoded and shrunk to fit THUMB_W x THUMB_H; empty when it can't be (or is too big)
+Image decode_thumb(const std::string &path) {
+    Image out;
+    int w = 0, h = 0, n = 0;
+    if (!stbi_info(path.c_str(), &w, &h, &n) || w <= 0 || h <= 0 || static_cast<long long>(w) * h > THUMB_MAX_PIXELS)
+        return out;
+    unsigned char *data = stbi_load(path.c_str(), &w, &h, &n, 4);
+    if (!data)
+        return out;
+    const float scale = std::min({1.f, static_cast<float>(THUMB_W) / w, static_cast<float>(THUMB_H) / h});
+    out.width = std::max(1, static_cast<int>(w * scale));
+    out.height = std::max(1, static_cast<int>(h * scale));
+    out.pixels.resize(static_cast<size_t>(out.width) * out.height);
+    for (int y = 0; y < out.height; y++) {
+        const long long y0 = static_cast<long long>(y) * h / out.height;
+        const long long y1 = std::max(y0 + 1, static_cast<long long>(y + 1) * h / out.height);
+        for (int x = 0; x < out.width; x++) {
+            const long long x0 = static_cast<long long>(x) * w / out.width;
+            const long long x1 = std::max(x0 + 1, static_cast<long long>(x + 1) * w / out.width);
+            unsigned long long sum[4] = {};
+            for (long long sy = y0; sy < y1; sy++) {
+                const unsigned char *p = data + (sy * w + x0) * 4;
+                for (long long sx = x0; sx < x1; sx++, p += 4)
+                    for (int c = 0; c < 4; c++)
+                        sum[c] += p[c];
+            }
+            const unsigned long long count = static_cast<unsigned long long>((y1 - y0) * (x1 - x0));
+            uint32_t px = 0;
+            for (int c = 0; c < 4; c++)  // (R, G, B, A in memory, as Image has them)
+                px |= static_cast<uint32_t>((sum[c] + count / 2) / count) << (c * 8);
+            out.pixels[static_cast<size_t>(y) * out.width + x] = px;
+        }
+    }
+    stbi_image_free(data);
+    return out;
+}
+
+void thumb_thread() {
+    for (;;) {
+        ThumbJob job;
+        {
+            std::lock_guard<std::mutex> guard(thumb_lock);
+            if (thumb_wanted.empty()) {
+                thumb_running = false;
+                return;
+            }
+            job = std::move(thumb_wanted.front());
+            thumb_wanted.erase(thumb_wanted.begin());
+            thumb_busy = job.key;
+        }
+        Image image = decode_thumb(job.path);
+        std::lock_guard<std::mutex> guard(thumb_lock);
+        thumb_made.emplace_back(job.key, std::move(image));
+        thumb_busy.clear();
+    }
+}
+
+// The thumbnails the tiles on show lack, to decode (this list replaces the last; empty: none)
+void want_thumbs(std::vector<ThumbJob> list) {
+    std::lock_guard<std::mutex> guard(thumb_lock);
+    list.erase(std::remove_if(list.begin(), list.end(),
+                              [](const ThumbJob &j) {
+                                  return j.key == thumb_busy ||
+                                         std::any_of(thumb_made.begin(), thumb_made.end(), [&](const auto &m) { return m.first == j.key; });
+                              }),
+               list.end());
+    thumb_wanted = std::move(list);
+    if (!thumb_wanted.empty() && !thumb_running) {
+        thumb_running = true;
+        std::thread(thumb_thread).detach();
+    }
+}
+
+// Thumbnails decoded meanwhile, into the cache; true when any came (the tiles drawn again)
+bool poll_thumbs() {
+    std::vector<std::pair<std::string, Image>> made;
+    {
+        std::lock_guard<std::mutex> guard(thumb_lock);
+        made.swap(thumb_made);
+    }
+    if (made.empty())
+        return false;
+    for (auto &m : made) {
+        Thumb &t = thumbs[m.first];
+        thumb_bytes -= t.image.pixels.size() * 4;
+        t.image = std::move(m.second);
+        thumb_bytes += t.image.pixels.size() * 4;
+        t.used = ++thumb_clock;
+    }
+    // past the caps: the least recently drawn go
+    while (!thumbs.empty() && (thumbs.size() > THUMB_MAX_COUNT || thumb_bytes > THUMB_MAX_BYTES)) {
+        auto oldest = thumbs.begin();
+        for (auto it = thumbs.begin(); it != thumbs.end(); ++it)
+            if (it->second.used < oldest->second.used)
+                oldest = it;
+        thumb_bytes -= oldest->second.image.pixels.size() * 4;
+        thumbs.erase(oldest);
+    }
+    return true;
+}
+
 // --- drawing -----------------------------------------------------------------------------------------
 
 // a rounded rectangle with a 1 px border
@@ -2776,6 +3643,221 @@ const Image &shadow_for(int w, int h) {
         it = cache.emplace(key, make_shadow(w, h, 150)).first;
     }
     return it->second;
+}
+
+// The longest start of s (whole characters) at most max_w wide at px: its length in bytes
+size_t fitting(Canvas &c, const std::string &s, int px, int max_w) {
+    std::vector<size_t> ends;  // each character's end
+    for (size_t at = 0; at < s.size();) {
+        at = next_char(s, at);
+        ends.push_back(at);
+    }
+    size_t lo = 0, hi = ends.size();  // (how many characters fit: a binary search)
+    while (lo < hi) {
+        const size_t mid = (lo + hi + 1) / 2;
+        if (c.text_width(std::string_view(s).substr(0, ends[mid - 1]), px) <= max_w)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    return lo == 0 ? 0 : ends[lo - 1];
+}
+
+// A tile's name, centred on cx: two lines at most (broken before a dot or after a space, a dash or an
+// underscore near the end of what fits), the rest cut short with "..."
+void draw_tile_name(Canvas &c, const std::string &name, int cx, int y, int max_w, Color col) {
+    const int px = 14;
+    if (c.text_width(name, px) <= max_w) {
+        c.text_centered(cx, y, name, px, col);
+        return;
+    }
+    size_t cut = fitting(c, name, px, max_w);
+    if (cut == 0)
+        cut = next_char(name, 0);
+    for (size_t k = cut; k > cut / 2 && k > 1; k--) {
+        const char ch = name[k - 1];
+        if (ch == ' ' || ch == '-' || ch == '_') {
+            cut = k;
+            break;
+        }
+        if (ch == '.') {
+            cut = k - 1;
+            break;
+        }
+    }
+    std::string rest = name.substr(cut);
+    if (c.text_width(rest, px) > max_w)
+        rest = rest.substr(0, fitting(c, rest, px, max_w - c.text_width("...", px))) + "...";
+    c.text_centered(cx, y, name.substr(0, cut), px, col);
+    c.text_centered(cx, y + 18, rest, px, col);
+}
+
+// Large icons: the tiles on show (a thumbnail or a big icon, the name under it); the thumbnails they
+// lack are asked for
+void draw_tiles(Canvas &c, const std::string &drop, bool drop_ok) {
+    const int n = static_cast<int>(S.entries.size()), cols = grid_cols();
+    const int first = static_cast<int>(S.scroll) * cols, last = std::min(n, first + lines_shown() * cols);
+    const bool any = !S.chosen.empty(), keyboard = shell::hwkeyboard_connected();
+    const bool pictures = !in_archive(S.path) && S.path != RECYCLE;  // (thumbnails of real files only)
+    std::vector<ThumbJob> want;
+    for (int i = std::max(0, first); i < last; i++) {
+        const Entry &e = S.entries[i];
+        const Rect r = tile_rect(i);
+        const std::string row_key = "row" + std::to_string(i), check_key = "check" + std::to_string(i);
+        const bool chosen = S.chosen.count(e.path) > 0, hot = S.hover == row_key || S.hover == check_key;
+        const bool target = drop_ok && e.dir && drop == e.path && hot;
+        if (chosen || target)
+            c.fill_round_rect(r.x, r.y, r.w, r.h, 6, SELECTED);
+        else if (hot)
+            c.fill_round_rect(r.x, r.y, r.w, r.h, 6, HOVER);
+        if (i == S.cursor && !chosen && keyboard) {  // the keyboard's place, outlined
+            c.fill_rect(r.x + 2, r.y + 1, r.w - 4, 1, TEXT3);
+            c.fill_rect(r.x + 2, r.y + r.h - 2, r.w - 4, 1, TEXT3);
+            c.fill_rect(r.x + 1, r.y + 2, 1, r.h - 4, TEXT3);
+            c.fill_rect(r.x + r.w - 2, r.y + 2, 1, r.h - 4, TEXT3);
+        }
+        // the picture: its thumbnail once decoded, else its icon
+        const int pcx = r.x + r.w / 2, pcy = r.y + 8 + THUMB_H / 2;
+        const Image *picture = nullptr;
+        if (pictures && has_thumb(e)) {
+            const std::string key = thumb_key(e);
+            const auto it = thumbs.find(key);
+            if (it == thumbs.end()) {
+                want.push_back(ThumbJob{key, e.path});
+            } else {
+                it->second.used = ++thumb_clock;
+                if (!it->second.image.empty())
+                    picture = &it->second.image;
+            }
+        }
+        if (picture) {
+            const int ix = pcx - picture->width / 2, iy = pcy - picture->height / 2;
+            c.fill_rect(ix - 1, iy - 1, picture->width + 2, picture->height + 2, BORDER);  // (a thin frame)
+            c.draw_image(*picture, ix, iy);
+        } else {
+            draw_icon(c, e.icon, static_cast<float>(pcx), static_cast<float>(pcy), 96);
+        }
+        // (a cut entry is shown faded until it is pasted)
+        const bool cut = S.clipboard.cut && std::find(S.clipboard.paths.begin(), S.clipboard.paths.end(), e.path) != S.clipboard.paths.end();
+        if (cut)
+            c.fill_rect(r.x + 4, r.y + 4, r.w - 8, THUMB_H + 8, Color{CONTENT_BG.r, CONTENT_BG.g, CONTENT_BG.b, 0x90});
+        // the check box: at the top left, on the tile under the pointer and on all once one is chosen
+        if (chosen || hot || any) {
+            const int bx = r.x + 8, by = r.y + 8;
+            if (chosen) {
+                c.fill_round_rect(bx, by, 18, 18, 4, ACCENT);
+                draw_icon(c, Icon::Check, bx + 9.f, by + 9.f, 14);
+            } else {
+                c.fill_round_rect(bx, by, 18, 18, 4, TEXT3);
+                c.fill_round_rect(bx + 1, by + 1, 16, 16, 3, CONTENT_BG);
+            }
+        }
+        if (S.rename.active && S.rename_path == e.path) {
+            const Rect box{r.x + 4, r.y + THUMB_H + 16, r.w - 8, 30};
+            panel(c, box.x, box.y, box.w, box.h, 4, CONTROL, ACCENT);
+            draw_edit(c, box, S.rename, 14);
+        } else {
+            draw_tile_name(c, e.name, r.x + r.w / 2, r.y + THUMB_H + 32, r.w - 12, cut ? TEXT3 : TEXT);
+        }
+    }
+    want_thumbs(std::move(want));
+}
+
+// One of the editor's lines at (x, base): the characters scrolled off to the left (skip pixels) left
+// out, and only those that fit in max_w drawn (measured one by one: a long line costs no more)
+void draw_editor_line(Canvas &c, const std::string &line, int x, int base, int max_w, int skip) {
+    const std::string shown = expand_tabs(line);
+    const std::string_view view(shown);
+    size_t at = 0;
+    int width = 0;
+    while (width < skip && at < shown.size()) {
+        const size_t next = next_char(shown, at);
+        width += c.text_width(view.substr(at, next - at), EDIT_PX);
+        at = next;
+    }
+    const int left = x + (width - skip);  // (at or right of x: a character cut by the edge isn't drawn)
+    size_t end = at;
+    int used = 0;
+    while (end < shown.size()) {
+        const size_t next = next_char(shown, end);
+        const int w = c.text_width(view.substr(end, next - end), EDIT_PX);
+        if (left - x + used + w > max_w)
+            break;
+        used += w;
+        end = next;
+    }
+    if (end > at)
+        c.text(left, base, view.substr(at, end - at), EDIT_PX, TEXT);
+}
+
+// The editor: the title bar (the file's name, whether it changed, Close), the numbered lines with the
+// caret, the status bar (where the caret is, the line endings, what the buttons do)
+void draw_editor(Canvas &c) {
+    Editor &ed = S.editor;
+    editor_fix_caret();
+    editor_clamp_scroll();
+    c.fill_rect(0, 0, S.w, S.h, WINDOW_BG);
+    c.fill_rect(0, 0, S.w, 1, BORDER_ACTIVE);
+    c.fill_rect(0, S.h - 1, S.w, 1, BORDER_ACTIVE);
+    c.fill_rect(0, 0, 1, S.h, BORDER_ACTIVE);
+    c.fill_rect(S.w - 1, 0, 1, S.h, BORDER_ACTIVE);
+    draw_icon(c, Icon::Notepad, 26, TITLE_H / 2.f, 20);
+    const std::string title = (ed.modified ? "*" : "") + base_name(ed.path) + (ed.modified ? "  (modified)" : "") +
+                              (ed.read_only ? "  (read-only)" : "") + "  -  " + folder_of(ed.path);
+    c.text(46, 26, title, 15, TEXT, Weight::Regular, S.w - 46 - 46 - 10);
+    const Rect cb = close_button();
+    if (S.hover == "ed-close")
+        c.fill_round_rect(cb.x, cb.y + 1, cb.w - 1, cb.h - 1, 6, CLOSE_RED);
+    const float ccx = cb.x + cb.w / 2.f, ccy = cb.y + cb.h / 2.f;
+    c.line(ccx - 6, ccy - 6, ccx + 6, ccy + 6, 1.4f, TEXT);
+    c.line(ccx - 6, ccy + 6, ccx + 6, ccy - 6, 1.4f, TEXT);
+
+    // the lines: numbers in a column of their own, the caret's line lit
+    const Rect a = editor_area();
+    c.fill_rect(a.x, a.y, a.w, a.h, CONTENT_BG);
+    c.fill_rect(a.x, a.y, a.w, 1, BORDER);
+    const int gutter = editor_gutter(), tx = editor_text_x(), tw = a.x + a.w - 18 - tx;
+    c.fill_rect(a.x, a.y + 1, gutter, a.h - 1, WINDOW_BG);
+    c.fill_rect(a.x + gutter, a.y + 1, 1, a.h - 1, BORDER);
+    // (a long line moved left, so the caret stays in view)
+    const int caret_x = c.text_width(expand_tabs(std::string_view(ed.lines[ed.line]).substr(0, ed.col)), EDIT_PX);
+    if (caret_x - ed.scroll_x > tw - 24)
+        ed.scroll_x = caret_x - (tw - 24);
+    else if (caret_x < ed.scroll_x)
+        ed.scroll_x = std::max(0, caret_x - tw / 3);
+    const int rows = editor_rows(), first = static_cast<int>(ed.scroll), count = static_cast<int>(ed.lines.size());
+    for (int i = first; i < count && i < first + rows; i++) {
+        const int y = a.y + EDIT_TOP_PAD + (i - first) * EDIT_LINE_H, base = y + 18;
+        if (i == ed.line)
+            c.fill_rect(a.x + gutter + 1, y, a.w - gutter - 1, EDIT_LINE_H, rgb(0xffffff, 0x10));
+        else if (S.hover == "ed-line" + std::to_string(i))
+            c.fill_rect(a.x + gutter + 1, y, a.w - gutter - 1, EDIT_LINE_H, rgb(0xffffff, 0x08));
+        const std::string number = std::to_string(i + 1);
+        c.text(a.x + gutter - 10 - c.text_width(number, 13), base, number, 13, i == ed.line ? TEXT2 : TEXT3);
+        draw_editor_line(c, ed.lines[i], tx, base, tw, ed.scroll_x);
+        if (i == ed.line)
+            c.fill_rect(tx + caret_x - ed.scroll_x, y + 3, 2, EDIT_LINE_H - 6, ACCENT);
+    }
+    if (count > rows) {  // the scroll bar
+        const float total = static_cast<float>(count);
+        const int bh = std::max(30, static_cast<int>(a.h * rows / total));
+        const int by = a.y + static_cast<int>((a.h - bh) * (ed.scroll / (total - rows)));
+        c.fill_round_rect(a.x + a.w - 8, by, 4, bh, 2, SCROLLBAR);
+    }
+
+    // the status bar
+    const int sy = files_bottom();
+    c.fill_rect(1, sy, S.w - 2, 1, BORDER);
+    long long column = 1;
+    for (size_t k = 0; k < ed.col; k++)
+        if ((static_cast<unsigned char>(ed.lines[ed.line][k]) & 0xc0) != 0x80)
+            column++;
+    const std::string where = "Line " + std::to_string(ed.line + 1) + " of " + std::to_string(count) + ", column " + std::to_string(column) +
+                              "      " + (ed.crlf ? "Windows (CRLF)" : "Unix (LF)") + "      UTF-8";
+    c.text(16, sy + 19, where, 13, TEXT2);
+    const std::string help = shell::hwkeyboard_connected() ? "Ctrl+S: save    Esc: close    Triangle: type the line on the PS4's keyboard"
+                                                           : "Cross or Triangle: type the line    Square: menu    Circle: close";
+    c.text(S.w - 16 - c.text_width(help, 13), sy + 19, help, 13, TEXT3);
 }
 
 void draw_files(Canvas &c) {
@@ -2899,30 +3981,33 @@ void draw_files(Canvas &c) {
             c.fill_rect(r.x + 10, r.y + r.h + NAV_GAP / 2, r.w - 20, 1, BORDER);
     }
 
-    // the list's header: its columns, the one it is sorted by with an arrow
+    // the list's header: its columns, the one it is sorted by with an arrow (Details only)
+    const bool grid = grid_view();
     const Rect hd = files_header();
-    c.fill_rect(hd.x, hd.y, hd.w, hd.h, CONTENT_BG);
-    const char *const titles[] = {"Name", place ? "Type" : S.path == RECYCLE ? "Date deleted" : "Date modified", place ? "Free space" : "Type",
-                                  place ? "" : "Size"};
-    for (int i = 0; i < 4; i++) {
-        const int x = files_column_x(i), next = i < 3 ? files_column_x(i + 1) : hd.x + hd.w;
-        if (!place && S.hover == "col" + std::to_string(i))
-            c.fill_rect(x - 10, hd.y + 2, next - x, hd.h - 4, HOVER);
-        if (i > 0)
-            c.fill_rect(x - 10, hd.y + 8, 1, hd.h - 16, BORDER);
-        c.text(x, hd.y + 21, titles[i], 13, TEXT2);
-        if (!place && S.sort_by == i) {  // a small arrow, up for A to Z
-            const float tx = x + c.text_width(titles[i], 13) + 12.f, ty = hd.y + hd.h / 2.f, d = S.sort_down ? 3.f : -3.f;
-            c.line(tx - 4, ty - d, tx, ty + d, 1.4f, TEXT3);
-            c.line(tx, ty + d, tx + 4, ty - d, 1.4f, TEXT3);
+    if (!grid) {
+        c.fill_rect(hd.x, hd.y, hd.w, hd.h, CONTENT_BG);
+        const char *const titles[] = {"Name", place ? "Type" : S.path == RECYCLE ? "Date deleted" : "Date modified", place ? "Free space" : "Type",
+                                      place ? "" : "Size"};
+        for (int i = 0; i < 4; i++) {
+            const int x = files_column_x(i), next = i < 3 ? files_column_x(i + 1) : hd.x + hd.w;
+            if (!place && S.hover == "col" + std::to_string(i))
+                c.fill_rect(x - 10, hd.y + 2, next - x, hd.h - 4, HOVER);
+            if (i > 0)
+                c.fill_rect(x - 10, hd.y + 8, 1, hd.h - 16, BORDER);
+            c.text(x, hd.y + 21, titles[i], 13, TEXT2);
+            if (!place && S.sort_by == i) {  // a small arrow, up for A to Z
+                const float tx = x + c.text_width(titles[i], 13) + 12.f, ty = hd.y + hd.h / 2.f, d = S.sort_down ? 3.f : -3.f;
+                c.line(tx - 4, ty - d, tx, ty + d, 1.4f, TEXT3);
+                c.line(tx, ty + d, tx + 4, ty - d, 1.4f, TEXT3);
+            }
         }
+        c.fill_rect(hd.x + 8, hd.y + hd.h - 1, hd.w - 16, 1, BORDER);
     }
-    c.fill_rect(hd.x + 8, hd.y + hd.h - 1, hd.w - 16, 1, BORDER);
 
-    // the rows
+    // the rows (Details), or the tiles (Large icons)
     const Rect list = files_list();
     c.fill_rect(list.x, list.y, list.w, list.h, CONTENT_BG);
-    const int shown = files_rows();
+    const int shown = grid ? 0 : files_rows();  // (rows drawn; none here for the tiles: draw_tiles)
     clamp_scroll();
     const int first = static_cast<int>(S.scroll);
     if (!n) {
@@ -2935,6 +4020,10 @@ void draw_files(Canvas &c) {
         c.text_centered(list.x + list.w / 2, list.y + 60, why.c_str(), 15, TEXT3);
     }
     const bool keyboard = shell::hwkeyboard_connected();
+    if (grid)
+        draw_tiles(c, drop, drop_ok);
+    else
+        want_thumbs({});  // (none wanted: the decoding stops after the one under way)
     const int col1 = files_column_x(1), col2 = files_column_x(2), col3 = files_column_x(3), nx = list.x + 78;
     for (int i = first; i < n && i < first + shown; i++) {
         const Entry &e = S.entries[i];
@@ -2987,7 +4076,7 @@ void draw_files(Canvas &c) {
     }
     // a selection rectangle being drawn
     if (S.banding) {
-        const float y0 = list.y + (S.band_y - S.scroll) * ROW_H;
+        const float y0 = list.y + (S.band_y - static_cast<int>(S.scroll)) * line_h();
         const float lx0 = static_cast<float>(list.x), lx1 = static_cast<float>(list.x + list.w);
         const float ly0 = static_cast<float>(list.y), ly1 = static_cast<float>(list.y + list.h);
         const int x0 = static_cast<int>(std::clamp(std::min(S.band_x, S.px), lx0, lx1));
@@ -3009,11 +4098,12 @@ void draw_files(Canvas &c) {
         c.fill_rect(list.x + 2, list.y, 2, list.h, ACCENT);
         c.fill_rect(list.x + list.w - 4, list.y, 2, list.h, ACCENT);
     }
-    // the scroll bar
-    if (n > shown) {
-        const float total = static_cast<float>(n);
-        const int bh = std::max(30, static_cast<int>(list.h * shown / total));
-        const int by = list.y + static_cast<int>((list.h - bh) * (S.scroll / (total - shown)));
+    // the scroll bar (in lines: rows, or rows of tiles)
+    const int lines = lines_total(), lines_on = lines_shown();
+    if (lines > lines_on) {
+        const float total = static_cast<float>(lines);
+        const int bh = std::max(30, static_cast<int>(list.h * lines_on / total));
+        const int by = list.y + static_cast<int>((list.h - bh) * (S.scroll / (total - lines_on)));
         c.fill_round_rect(list.x + list.w - 8, by, 4, bh, 2, SCROLLBAR);
     }
 
@@ -3130,7 +4220,10 @@ void draw_dialog(Canvas &c) {
         const bool danger = primary && S.dialog.kind == DialogKind::Delete;
         const Color fill = danger ? (hot ? rgb(0xe0453a) : CLOSE_RED) : primary ? (hot ? ACCENT_HOT : ACCENT) : (hot ? BUTTON_HOT : BUTTON);
         panel(c, b.x, b.y, b.w, b.h, 5, fill, danger ? rgb(0xa32317) : primary ? ACCENT_BORDER : BUTTON_BORDER);
-        const char *label = i == S.dialog.buttons() - 1 && i > 0 ? "Cancel" : S.dialog.kind == DialogKind::Delete ? "Delete" : "OK";
+        const char *label = i == S.dialog.buttons() - 1 && i > 0           ? "Cancel"
+                            : S.dialog.kind == DialogKind::Delete          ? "Delete"
+                            : S.dialog.kind == DialogKind::SaveChanges     ? (i == 0 ? "Save" : "Don't save")
+                                                                           : "OK";
         c.text_centered(b.x + b.w / 2, b.y + 28, label, 15, danger ? rgb(0xffffff) : primary ? ACCENT_TEXT : TEXT);
     }
 }
@@ -3149,9 +4242,14 @@ void open_at(const std::string &folder) {
         fresh.x = S.x, fresh.y = S.y, fresh.w = S.w, fresh.h = S.h;
         fresh.archive_job = std::move(S.archive_job);  // (one may be running: its end is handled as asked)
         fresh.archive_job_running = S.archive_job_running;
+        fresh.large_icons = S.large_icons;
+        fresh.editor = std::move(S.editor);  // (a file with changes not saved stays open)
         S = std::move(fresh);
         S.visible = true;
     }
+    // a folder asked for: the editor closed first, unless it holds changes not saved
+    if (S.editor.open && !S.editor.modified)
+        S.editor = Editor{};
     update_places(true);  // (a USB drive plugged in since)
     std::string path = folder;
     if (path.rfind("file://", 0) == 0)
@@ -3226,6 +4324,9 @@ bool input(const shell::Input &in, const std::vector<shell::KeyEvent> &keys, int
     }
     job_tick();
     poll_count();
+    poll_hash();
+    if (poll_thumbs())
+        S.dirty = true;
     // after the PS4's keyboard: nothing is pressed until the buttons that closed it are let go (and
     // the browser doesn't get those presses either)
     if (S.held_back && !in.held)
@@ -3281,6 +4382,8 @@ bool input(const shell::Input &in, const std::vector<shell::KeyEvent> &keys, int
         // are dragged or a selection rectangle is drawn)
         if (S.menu.open)
             S.menu.open = false;
+        else if (!S.dialog.open && S.editor.open)
+            open_menu("editor", px, py);  // (the editor's menu, wherever the pointer is)
         else if (!S.dialog.open && !S.dragged.active && !S.banding)
             open_menu(S.hover, px, py);
         S.dirty = true;
@@ -3296,10 +4399,11 @@ bool input(const shell::Input &in, const std::vector<shell::KeyEvent> &keys, int
         acted = true;
         // (held at the list's top or bottom: it scrolls)
         const Rect list = files_list();
+        const float speed = dt * 12 * ROW_H / line_h();  // (as fast in pixels for rows and tiles)
         if (px >= list.x && px < list.x + list.w && py < list.y + 24 && py >= list.y - 8)
-            S.scroll = std::max(0.f, S.scroll - dt * 12), S.dirty = true;
+            S.scroll = std::max(0.f, S.scroll - speed), S.dirty = true;
         else if (px >= list.x && px < list.x + list.w && py > list.y + list.h - 24 && py < list.y + list.h + 8)
-            S.scroll += dt * 12, S.dirty = true;
+            S.scroll += speed, S.dirty = true;
         clamp_scroll();
     }
     // a selection rectangle: the rows it covers, chosen (the list scrolls past its ends)
@@ -3310,20 +4414,33 @@ bool input(const shell::Input &in, const std::vector<shell::KeyEvent> &keys, int
             S.dirty = true;
         } else {
             const Rect list = files_list();
-            const float before = S.scroll;
+            const float before = S.scroll, lh = static_cast<float>(line_h());
             if (py < list.y)
-                S.scroll -= dt * 12;
+                S.scroll -= dt * 12 * ROW_H / lh;
             else if (py > list.y + list.h)
-                S.scroll += dt * 12;
+                S.scroll += dt * 12 * ROW_H / lh;
             clamp_scroll();
             if (S.scroll != before)
                 S.dirty = true;
-            const float row = (std::clamp(py, static_cast<float>(list.y), static_cast<float>(list.y + list.h - 1)) - list.y) / ROW_H + S.scroll;
-            if (std::fabs(row - S.band_y) * ROW_H > 4 || std::fabs(px - S.band_x) > 4) {
-                const int from = static_cast<int>(std::floor(std::min(S.band_y, row))), to = static_cast<int>(std::floor(std::max(S.band_y, row)));
+            // (in lines from the list's top, the lines scrolled past included)
+            const float row = (std::clamp(py, static_cast<float>(list.y), static_cast<float>(list.y + list.h - 1)) - list.y) / lh +
+                              static_cast<int>(S.scroll);
+            if (std::fabs(row - S.band_y) * lh > 4 || std::fabs(px - S.band_x) > 4) {
                 std::set<std::string> covered;
-                for (int i = std::max(0, from); i <= to && i < static_cast<int>(S.entries.size()); i++)
-                    covered.insert(S.entries[i].path);
+                if (grid_view()) {  // the tiles the rectangle meets (in the list's pixels, scrolling included)
+                    const float x0 = std::min(S.band_x, px), x1 = std::max(S.band_x, px);
+                    const float y0 = std::min(S.band_y, row) * lh, y1 = std::max(S.band_y, row) * lh;
+                    const int cols = grid_cols();
+                    for (int i = 0; i < static_cast<int>(S.entries.size()); i++) {
+                        const float tx = static_cast<float>(list.x + 8 + (i % cols) * TILE_W), ty = static_cast<float>((i / cols) * TILE_H + 4);
+                        if (tx < x1 && tx + TILE_W - 8 > x0 && ty < y1 && ty + TILE_H - 8 > y0)
+                            covered.insert(S.entries[i].path);
+                    }
+                } else {
+                    const int from = static_cast<int>(std::floor(std::min(S.band_y, row))), to = static_cast<int>(std::floor(std::max(S.band_y, row)));
+                    for (int i = std::max(0, from); i <= to && i < static_cast<int>(S.entries.size()); i++)
+                        covered.insert(S.entries[i].path);
+                }
                 if (covered != S.chosen) {
                     S.chosen.swap(covered);
                     S.dirty = true;
@@ -3351,6 +4468,8 @@ bool input(const shell::Input &in, const std::vector<shell::KeyEvent> &keys, int
             S.dialog.open = false;
         } else if (S.menu.open) {
             S.menu.open = false;
+        } else if (S.editor.open) {
+            ask_close_editor();  // (with changes: Save / Don't save / Cancel)
         } else if (S.dragged.active || S.banding) {
             S.dragged = DraggedFiles{};
             S.banding = false;
@@ -3367,15 +4486,18 @@ bool input(const shell::Input &in, const std::vector<shell::KeyEvent> &keys, int
             return true;
         }
     }
-    // Triangle: the address bar
+    // Triangle: the address bar (in the editor: the caret's line typed on the PS4's keyboard)
     if (live && (in.pressed & shell::BTN_SWITCH)) {
         acted = true;
-        if (!modal)
+        if (!modal && S.editor.open)
+            ask_line(S.editor.line);
+        else if (!modal)
             start_address();
         S.dirty = true;
     }
     // the D-pad: steps through the menu or the dialog (the pointer goes there), else up and down move
-    // the selection (the pointer follows it, for Cross), left and right are Back and Forward
+    // the selection (the pointer follows it, for Cross), left and right are Back and Forward (Large
+    // icons: they move the selection too; the editor: the caret, the pointer onto its line)
     const uint32_t dpad = in.repeat & (shell::BTN_UP | shell::BTN_DOWN | shell::BTN_LEFT | shell::BTN_RIGHT);
     if (live && dpad) {
         acted = true;
@@ -3386,23 +4508,42 @@ bool input(const shell::Input &in, const std::vector<shell::KeyEvent> &keys, int
         } else if (S.menu.open) {
             if (dpad & (shell::BTN_UP | shell::BTN_DOWN))
                 step_menu((dpad & shell::BTN_DOWN) ? 1 : -1);
+        } else if (S.editor.open) {
+            const uint16_t keys_of[] = {VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT};
+            const uint32_t buttons[] = {shell::BTN_UP, shell::BTN_DOWN, shell::BTN_LEFT, shell::BTN_RIGHT};
+            for (int i = 0; i < 4; i++)
+                if (dpad & buttons[i])
+                    editor_key(KeyEvent{keys_of[i], 0, true, true});
+            if (S.editor.open)
+                point_at_caret();
         } else {
             if (dpad & shell::BTN_UP)
                 files_key(KeyEvent{VK_UP, 0, true, true});
             if (dpad & shell::BTN_DOWN)
                 files_key(KeyEvent{VK_DOWN, 0, true, true});
-            if (!typing && (dpad & (shell::BTN_UP | shell::BTN_DOWN)) && S.cursor >= 0)
-                point_at_row(S.cursor);
-            if (!typing && (dpad & shell::BTN_LEFT))
-                go_back();
-            else if (!typing && (dpad & shell::BTN_RIGHT))
-                go_forward();
+            if (!typing && grid_view() && (dpad & (shell::BTN_LEFT | shell::BTN_RIGHT))) {
+                files_key(KeyEvent{static_cast<uint16_t>((dpad & shell::BTN_LEFT) ? VK_LEFT : VK_RIGHT), 0, true, true});
+                if (S.cursor >= 0)
+                    point_at_row(S.cursor);
+            } else {
+                if (!typing && (dpad & (shell::BTN_UP | shell::BTN_DOWN)) && S.cursor >= 0)
+                    point_at_row(S.cursor);
+                if (!typing && (dpad & shell::BTN_LEFT))
+                    go_back();
+                else if (!typing && (dpad & shell::BTN_RIGHT))
+                    go_forward();
+            }
         }
     }
-    // the right stick, the wheel
+    // the right stick, the wheel (Large icons: a line's worth of pixels; the editor: its lines)
     if (in.scroll != 0 && !modal) {
-        S.scroll += in.scroll;
-        clamp_scroll();
+        if (S.editor.open) {
+            S.editor.scroll += in.scroll;
+            editor_clamp_scroll();
+        } else {
+            S.scroll += grid_view() ? in.scroll * ROW_H / TILE_H : in.scroll;
+            clamp_scroll();
+        }
         S.dirty = true;
         acted = true;
     }
@@ -3410,12 +4551,15 @@ bool input(const shell::Input &in, const std::vector<shell::KeyEvent> &keys, int
 }
 
 bool dirty() {
+    poll_hash();  // (first: Files closed stops the checksums' thread)
     const bool running = job_tick();
     if (archive::list_ready())
         archive_list_came();
     if (!S.visible)
         return false;
     poll_count();
+    if (poll_thumbs())
+        S.dirty = true;
     if (running && now_seconds() - S.job_drawn > 0.25)
         S.dirty = true;  // (its progress, 4 times a second)
     return S.dirty;
@@ -3424,9 +4568,13 @@ bool dirty() {
 void draw(ps4ui::Canvas &canvas) {
     S.w = canvas.width();
     S.h = canvas.height();
-    draw_files(canvas);
-    if (S.dragged.active)
-        draw_dragged(canvas);
+    if (S.editor.open) {
+        draw_editor(canvas);
+    } else {
+        draw_files(canvas);
+        if (S.dragged.active)
+            draw_dragged(canvas);
+    }
     draw_job(canvas);
     if (S.menu.open)
         draw_menu(canvas);

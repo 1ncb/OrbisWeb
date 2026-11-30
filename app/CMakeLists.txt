@@ -181,7 +181,7 @@ target_compile_options(wisp_common PRIVATE -std=c++20 -O2)
 
 # --- The UI (eboot.bin) ---------------------------------------------------------------------------
 add_executable(wisp ${SRC}/ui/main.cpp ${SRC}/ui/browser.cpp ${SRC}/ui/cursor.cpp ${SRC}/ui/platform.cpp ${SRC}/ui/process_manager.cpp
-    ${SRC}/ui/audio_out.cpp
+    ${SRC}/ui/audio_out.cpp ${SRC}/ui/logins.cpp ${SRC}/ui/upload_server.cpp
     ${SRC}/ui/ext/extensions.cpp ${SRC}/ui/ext/package.cpp ${SRC}/ui/files/files.cpp ${SRC}/ui/pages.cpp
     ${SRC}/ui/gpu_space.c ${SRC}/ui/shell/screen.cpp ${SRC}/ui/shell/input.cpp ${SRC}/ui/shell/keyboard.cpp
     ${SRC}/ui/shell/hwkeyboard.cpp ${SRC}/ui/shell/ps4_canvas.cpp ${SRC}/ui/shell/fileops.cpp ${SRC}/ui/shell/stb_impl.c

@@ -27,7 +27,9 @@
 #include "ext/extensions.h"
 #include "files/archives.h"
 #include "files/files.h"
+#include "logins.h"
 #include "pages.h"
+#include "upload_server.h"
 #include "platform.h"
 #include "process_manager.h"
 #include "shell/hwkeyboard.h"
@@ -47,6 +49,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <dirent.h>
 #include <fcntl.h>
 #include <ps4_kit.h>
@@ -136,7 +139,18 @@ struct ExtButton {
     ps4ui::Image icon;
 };
 
-enum class Overlay { None, Menu, Downloads, Extensions, Context, Addresses };
+enum class Overlay { None, Menu, Downloads, Extensions, Context, Addresses, Tabs, LoginOffer };
+
+// (v1.01) a tab closed lately, for Reopen closed tab (Ctrl+Shift+T): its address, title and WebKit's session state
+struct ClosedTab {
+    std::string uri, title;
+    GBytes *session = nullptr;
+};
+
+// (v1.01) a login a page sent, waiting for the user's answer (Save / Not now / Never for this site)
+struct LoginOffer {
+    std::string origin, user, password;
+};
 
 struct State {
     WebKitWebContext *context = nullptr;
@@ -236,6 +250,23 @@ struct State {
     guint rumble_stop = 0;
     // The WebGPU self-test asked for at this start (v00.31): since when, until its result came (0: none)
     double webgpu_test_since = 0;
+    // (v1.01) find in page: its bar up, the text, the matches (-1: not counted yet)
+    bool find_on = false;
+    std::string find_text;
+    int find_count = -1;
+    // (v1.01) tabs closed lately, the newest last (at most 10)
+    std::vector<ClosedTab> closed;
+    // (v1.01) the mobile layout's settings: a copy of settings with a phone's user agent, for the sites set so
+    WebKitSettings *mobile_settings = nullptr;
+    // (v1.01) picture in picture: the tab whose page shows in a corner over the others (0: none)
+    int pip_id = 0;
+    // (v1.01) the tab list (L3): its selection
+    int tabs_index = 0;
+    // (v1.01) a login waiting for an answer, and the row chosen
+    LoginOffer login_offer;
+    int login_index = 0;
+    // (v1.01) what the session file was last written with (save_session)
+    std::string session_written;
 };
 
 State S;
@@ -406,7 +437,7 @@ std::string to_uri(const std::string &typed)
     if (text == "about:orbisweb" || text == "about:wisp" || text == "about:version" || text == "about:about")
         return "orbisweb://about";
     // (v00.32: OrbisWeb's own pages, as a desktop browser's about: and chrome:// ones)
-    for (const char *page : { "settings", "history", "bookmarks", "cookies" })
+    for (const char *page : { "settings", "history", "bookmarks", "cookies", "logins", "newtab", "extensions" })
         if (text == std::string("about:") + page || text == std::string("chrome://") + page || text == std::string("orbisweb:") + page)
             return std::string("orbisweb://") + page;
     if (text.find("://") != std::string::npos || text.rfind("about:", 0) == 0 || text.rfind("file:", 0) == 0)
@@ -677,6 +708,113 @@ gboolean on_enter_fullscreen(WebKitWebView *view, gpointer);
 gboolean on_leave_fullscreen(WebKitWebView *view, gpointer);
 void open_address_keyboard();
 void edit_stop();
+std::string page_host(const std::string &uri);
+void find_end();
+
+// --- Per-site choices (v1.01): the zoom and the mobile layout, by host ---------------------------------------
+// /data/Wisp/sites.tsv: host, zoom (0: the default), mobile (1: a phone's user agent). Applied as a page of the
+// host commits; Ctrl +/-/0, R3 and a pinch keep the zoom, OPTIONS > Mobile layout the user agent.
+
+struct Site {
+    double zoom = 0;
+    bool mobile = false;
+};
+std::map<std::string, Site> g_sites;
+bool g_sites_loaded = false;
+constexpr const char *SITES_FILE = WISP_DATA "/sites.tsv";
+constexpr const char *MOBILE_AGENT =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1";
+
+void load_sites()
+{
+    if (g_sites_loaded)
+        return;
+    g_sites_loaded = true;
+    if (FILE *f = fopen(SITES_FILE, "r")) {
+        char host[512];
+        double zoom = 0;
+        int mobile = 0;
+        while (fscanf(f, "%511s %lf %d", host, &zoom, &mobile) == 3)
+            g_sites[host] = {zoom, mobile != 0};
+        fclose(f);
+    }
+}
+
+void save_sites()
+{
+    const std::string temp = std::string(SITES_FILE) + ".new";
+    if (FILE *f = fopen(temp.c_str(), "w")) {
+        for (const auto &[host, site] : g_sites)
+            if (site.zoom > 0 || site.mobile)
+                fprintf(f, "%s\t%.2f\t%d\n", host.c_str(), site.zoom, site.mobile ? 1 : 0);
+        fclose(f);
+        rename(temp.c_str(), SITES_FILE);
+    }
+}
+
+Site site_of(const std::string &host)
+{
+    load_sites();
+    const auto it = g_sites.find(host);
+    return it == g_sites.end() ? Site{} : it->second;
+}
+
+// Copies every setting (and WebKit feature) of from into to: the mobile layout's settings follow the others
+void copy_settings(WebKitSettings *from, WebKitSettings *to)
+{
+    guint count = 0;
+    GParamSpec **props = g_object_class_list_properties(G_OBJECT_GET_CLASS(from), &count);
+    for (guint i = 0; i < count; i++) {
+        GParamSpec *p = props[i];
+        if ((p->flags & G_PARAM_READWRITE) != G_PARAM_READWRITE || (p->flags & G_PARAM_CONSTRUCT_ONLY))
+            continue;
+        GValue value = G_VALUE_INIT;
+        g_value_init(&value, p->value_type);
+        g_object_get_property(G_OBJECT(from), p->name, &value);
+        g_object_set_property(G_OBJECT(to), p->name, &value);
+        g_value_unset(&value);
+    }
+    g_free(props);
+    WebKitFeatureList *features = webkit_settings_get_all_features();
+    for (gsize i = 0; i < webkit_feature_list_get_length(features); i++) {
+        WebKitFeature *feature = webkit_feature_list_get(features, i);
+        webkit_settings_set_feature_enabled(to, feature, webkit_settings_get_feature_enabled(from, feature));
+    }
+    webkit_feature_list_unref(features);
+}
+
+void sync_mobile_settings()
+{
+    if (!S.settings)
+        return;
+    if (!S.mobile_settings)
+        S.mobile_settings = webkit_settings_new();
+    copy_settings(S.settings, S.mobile_settings);
+    webkit_settings_set_user_agent(S.mobile_settings, MOBILE_AGENT);
+}
+
+// A tab's page committed: its host's zoom, and its user agent (a page that came with the other one loads again,
+// once)
+void apply_site(WebKitWebView *view, const std::string &uri)
+{
+    const std::string host = page_host(uri);
+    if (host.empty())
+        return;
+    const Site site = site_of(host);
+    const double zoom = site.zoom > 0 ? site.zoom : 1.0;
+    if (std::fabs(webkit_web_view_get_zoom_level(view) - zoom) > 0.001)
+        webkit_web_view_set_zoom_level(view, zoom);
+    WebKitSettings *want = site.mobile && S.mobile_settings ? S.mobile_settings : S.settings;
+    if (webkit_web_view_get_settings(view) != want) {
+        webkit_web_view_set_settings(view, want);
+        if (!g_object_get_data(G_OBJECT(view), "wisp-agent-reload")) {
+            g_object_set_data(G_OBJECT(view), "wisp-agent-reload", GINT_TO_POINTER(1));
+            webkit_web_view_reload(view);
+            return;
+        }
+    }
+    g_object_set_data(G_OBJECT(view), "wisp-agent-reload", nullptr);
+}
 
 void on_title(WebKitWebView *view, GParamSpec *, gpointer)
 {
@@ -724,8 +862,13 @@ void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer)
     if (event == WEBKIT_LOAD_STARTED && S.game_mode && active_tab() && active_tab()->view == view)
         set_game_mode(false, "the page loads another");
     // the history (v00.32): a tab's page committed (http and https; its title comes in on_title)
-    if (event == WEBKIT_LOAD_COMMITTED && tab_index(view) >= 0 && webkit_web_view_get_uri(view))
+    if (event == WEBKIT_LOAD_COMMITTED && tab_index(view) >= 0 && webkit_web_view_get_uri(view)) {
         pages::note_visit(webkit_web_view_get_uri(view));
+        apply_site(view, webkit_web_view_get_uri(view));   // (v1.01: the host's zoom and user agent)
+    }
+    // (v1.01) find in page ends with the page it searched
+    if (event == WEBKIT_LOAD_STARTED && S.find_on && active_tab() && active_tab()->view == view)
+        find_end();
     on_progress(view, nullptr, nullptr);
 }
 
@@ -1126,12 +1269,34 @@ WebKitWebView *on_create(WebKitWebView *view, WebKitNavigationAction *, gpointer
     return new_tab("", view, true);
 }
 
+// (v1.01) A tab gone, kept for Reopen closed tab (the session's reference is taken: the list owns it)
+void remember_closed(const std::string &uri, const std::string &title, GBytes *session)
+{
+    if (uri.empty() || uri == "about:blank" || uri.rfind("orbisweb://newtab", 0) == 0) {
+        if (session)
+            g_bytes_unref(session);
+        return;
+    }
+    S.closed.push_back({uri, title, session});
+    if (S.closed.size() > 10) {
+        if (S.closed.front().session)
+            g_bytes_unref(S.closed.front().session);
+        S.closed.erase(S.closed.begin());
+    }
+}
+
 void on_close(WebKitWebView *view, gpointer)
 {
     int i = tab_index(view);
     if (i < 0)
         return;
     wisp_log("tab %d (id %d) closed%s", i, S.tabs[i].id, memory_note().c_str());
+    {
+        WebKitWebViewSessionState *state = webkit_web_view_get_session_state(view);
+        remember_closed(S.tabs[i].uri, S.tabs[i].title, state ? webkit_web_view_session_state_serialize(state) : nullptr);
+        if (state)
+            webkit_web_view_session_state_unref(state);
+    }
     ext::tab_removed(S.tabs[i].id);
     ext::detach_tab(S.tabs[i].id);   // (the extensions' layer kept the content manager freed below)
     // hidden first: activate() below only hides the tabs it still has, and a view that WebKit
@@ -1570,8 +1735,333 @@ const char *const DEVICE_MEMORY = R"JS((() => {
 // A tab's content manager gets the browser's own scripts (ext::Browser::page_scripts: the extensions'
 // layer adds them back each time it sets a tab's scripts again). Not in sites' human checks: their
 // fingerprinting tells a script's class from a built-in one, and takes the page for a doctored browser.
+// --- Find in page (v1.01: OPTIONS > Find in page, Ctrl+F; D-pad up/down or F3 / Shift+F3 step, Circle or Esc
+// ends it) -------------------------------------------------------------------------------------------------------
+
+constexpr guint32 FIND_OPTIONS = WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE | WEBKIT_FIND_OPTIONS_WRAP_AROUND;
+
+void on_find_counted(WebKitFindController *, guint count, gpointer)
+{
+    S.find_count = static_cast<int>(count);
+    S.dirty = true;
+}
+
+void on_find_failed(WebKitFindController *, gpointer)
+{
+    S.find_count = 0;
+    S.dirty = true;
+}
+
+void on_find_found(WebKitFindController *, guint count, gpointer)
+{
+    if (count)
+        S.find_count = static_cast<int>(count);
+    S.dirty = true;
+}
+
+void find_start(const std::string &text)
+{
+    Tab *tab = active_tab();
+    if (!tab || text.empty())
+        return;
+    S.find_on = true;
+    S.find_text = text;
+    S.find_count = -1;
+    WebKitFindController *fc = webkit_web_view_get_find_controller(tab->view);
+    webkit_find_controller_count_matches(fc, text.c_str(), FIND_OPTIONS, 1000);
+    webkit_find_controller_search(fc, text.c_str(), FIND_OPTIONS, 1000);
+    S.dirty = true;
+}
+
+void find_step(bool back)
+{
+    Tab *tab = active_tab();
+    if (!tab || !S.find_on)
+        return;
+    WebKitFindController *fc = webkit_web_view_get_find_controller(tab->view);
+    if (back)
+        webkit_find_controller_search_previous(fc);
+    else
+        webkit_find_controller_search_next(fc);
+}
+
+void find_end()
+{
+    if (!S.find_on)
+        return;
+    S.find_on = false;
+    if (Tab *tab = active_tab())
+        webkit_find_controller_search_finish(webkit_web_view_get_find_controller(tab->view));
+    S.dirty = true;
+}
+
+void find_ask()
+{
+    if (!active_tab()) {
+        toast("Find in page works on a web page");
+        return;
+    }
+    ask_text("Find in page", S.find_text, [](bool ok, const std::string &text) {
+        if (ok)
+            find_start(text);
+    });
+}
+
+// --- Reader view (v1.01: OPTIONS > Reader view) ----------------------------------------------------------------
+// The page's main text (the element whose paragraphs hold the most text), without its scripts, styles, forms
+// and frames, shown in large type on a dark page in the same tab: Circle (Back) returns to the page. The script
+// runs in a world of its own, so the page's scripts never see it.
+
+const char *const READER_JS = R"JS((() => {
+  const scores = new Map();
+  for (const p of document.querySelectorAll('p, pre, blockquote, li')) {
+    const n = (p.innerText || '').trim().length;
+    if (n < 60) continue;
+    const a = p.parentElement;
+    if (a) scores.set(a, (scores.get(a) || 0) + n);
+    const b = a && a.parentElement;
+    if (b) scores.set(b, (scores.get(b) || 0) + n / 2);
+  }
+  let best = null, top = 0;
+  for (const [el, s] of scores) if (s > top) { top = s; best = el; }
+  if (!best || top < 400) return '';
+  const c = best.cloneNode(true);
+  c.querySelectorAll('script, style, link, noscript, iframe, frame, object, embed, form, button, input, select, textarea, nav, aside, footer, svg, canvas, video, audio, template').forEach(n => n.remove());
+  for (const n of c.querySelectorAll('*')) {
+    for (const at of [...n.attributes]) {
+      const k = at.name.toLowerCase();
+      if (k.startsWith('on') || k === 'style' || k === 'class' || k === 'id' || k === 'srcset' || k === 'sizes' ||
+          ((k === 'href' || k === 'src') && /^\s*(javascript|data:text\/html)/i.test(at.value)))
+        n.removeAttribute(at.name);
+    }
+  }
+  for (const img of c.querySelectorAll('img')) {
+    const s = img.currentSrc || img.src || img.getAttribute('data-src') || '';
+    if (s) img.setAttribute('src', s);
+  }
+  for (const a of c.querySelectorAll('a[href]')) a.setAttribute('href', a.href);
+  const h1 = document.querySelector('h1');
+  return ((h1 && h1.innerText.trim()) || document.title || '') + '\u0001' + c.innerHTML;
+})())JS";
+
+void reader_done(GObject *object, GAsyncResult *result, gpointer)
+{
+    auto *view = WEBKIT_WEB_VIEW(object);
+    GError *error = nullptr;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(view, result, &error);
+    std::string text;
+    if (value && jsc_value_is_string(value)) {
+        char *s = jsc_value_to_string(value);
+        text = s ? s : "";
+        g_free(s);
+    }
+    if (value)
+        g_object_unref(value);
+    if (error) {
+        wisp_log("reader: %s", error->message);
+        g_error_free(error);
+    }
+    const size_t mark = text.find('\x01');
+    if (tab_index(view) < 0)
+        return;
+    if (mark == std::string::npos) {
+        toast("This page has no article to show in Reader view");
+        return;
+    }
+    const std::string title = text.substr(0, mark);
+    const char *uri_c = webkit_web_view_get_uri(view);
+    const std::string uri = uri_c ? uri_c : "";
+    const std::string html =
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'; object-src 'none'; frame-src 'none'\">"
+        "<title>" + html_text(title) + "</title><style>"
+        ":root { color-scheme: dark; } body { margin: 0; background: #1b1b1d; color: #e4e4e4; font: 30px/1.7 Georgia, \"Liberation Serif\", serif; }"
+        "main { max-width: 1040px; margin: 0 auto; padding: 56px 40px 140px; } h1 { font: bold 54px/1.2 Roboto, \"Liberation Sans\", sans-serif; }"
+        "h2, h3, h4 { font-family: Roboto, \"Liberation Sans\", sans-serif; } img { max-width: 100%; height: auto; border-radius: 10px; }"
+        "a { color: #8ab4f8; } pre, code { white-space: pre-wrap; font-size: 22px; } blockquote { border-left: 4px solid #5f6368; margin-left: 0; padding-left: 24px; color: #bdc1c6; }"
+        "table { border-collapse: collapse; } td, th { border: 1px solid #3c4043; padding: 6px 10px; }"
+        ".src { font: 20px Roboto, \"Liberation Sans\", sans-serif; color: #9aa0a6; }</style></head><body><main>"
+        "<p class=\"src\">" + html_text(page_host(uri)) + " &middot; Reader view: Circle goes back to the page</p><h1>" + html_text(title) + "</h1>" +
+        text.substr(mark + 1) + "</main></body></html>";
+    webkit_web_view_load_html(view, html.c_str(), uri.c_str());
+}
+
+void reader_view()
+{
+    Tab *tab = active_tab();
+    if (!tab || tab->uri.rfind("http", 0) != 0) {
+        toast("Reader view works on a web page");
+        return;
+    }
+    webkit_web_view_evaluate_javascript(tab->view, READER_JS, -1, "orbisweb-reader", nullptr, nullptr, reader_done, nullptr);
+}
+
+// --- Saved logins (v1.01, ui/logins.h) ------------------------------------------------------------------------
+// A script of OrbisWeb's own (in a world pages can't reach) tells the browser when a form with a password is sent
+// ("save": the overlay asks Save / Not now / Never for this site) and when a page has a password field ("fill":
+// the newest login kept for the tab's origin goes in). The origin is always the tab's own address, never what a
+// page says.
+
+constexpr const char *LOGIN_WORLD = "orbisweb-logins";
+
+const char *const LOGIN_JS = R"JS((() => {
+  if (window.__orbiswebLogins) return;
+  window.__orbiswebLogins = true;
+  const post = m => { try { window.webkit.messageHandlers.orbiswebLogins.postMessage(m); } catch (e) {} };
+  const userField = pass => {
+    const scope = pass.form || document;
+    const fields = [...scope.querySelectorAll('input')].filter(i => !i.disabled && /^(text|email|tel|)$/.test(i.type) && i.offsetParent !== null);
+    const before = fields.filter(i => i.compareDocumentPosition(pass) & Node.DOCUMENT_POSITION_FOLLOWING);
+    if (before.length) return before[before.length - 1];
+    return fields.find(i => /user|mail|login|account|name/i.test((i.autocomplete || '') + ' ' + i.name + ' ' + i.id)) || null;
+  };
+  let sent = '';
+  const offer = () => {
+    const pass = [...document.querySelectorAll('input[type=password]')].find(p => p.value);
+    if (!pass) return;
+    const user = userField(pass);
+    const key = (user ? user.value : '') + '\n' + pass.value;
+    if (key === sent) return;
+    sent = key;
+    post({ kind: 'save', user: user ? user.value : '', password: pass.value });
+  };
+  document.addEventListener('submit', offer, true);
+  document.addEventListener('click', e => {
+    const b = e.target && e.target.closest && e.target.closest('button, input[type=submit], input[type=image], [role=button]');
+    if (b) setTimeout(offer, 0);
+  }, true);
+  document.addEventListener('keydown', e => { if (e.key === 'Enter') setTimeout(offer, 0); }, true);
+  const setValue = (input, value) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  window.__orbiswebFill = (user, password) => {
+    const pass = document.querySelector('input[type=password]');
+    if (!pass || pass.value) return;
+    const u = userField(pass);
+    if (u && user && !u.value) setValue(u, user);
+    setValue(pass, password);
+  };
+  let asked = false;
+  const ask = () => {
+    if (!asked && document.querySelector('input[type=password]')) {
+      asked = true;
+      post({ kind: 'fill' });
+    }
+  };
+  ask();
+  if (!asked) {
+    const watch = new MutationObserver(() => { ask(); if (asked) watch.disconnect(); });
+    watch.observe(document.documentElement, { childList: true, subtree: true });
+    setTimeout(() => watch.disconnect(), 30000);
+  }
+})();)JS";
+
+// "https://example.com" of an address (with its port when it has one)
+std::string origin_of(const std::string &uri)
+{
+    const size_t start = uri.find("://");
+    if (start == std::string::npos)
+        return {};
+    const size_t end = uri.find_first_of("/?#", start + 3);
+    return uri.substr(0, end);
+}
+
+// A string for a script: in double quotes, with what could end or break it escaped
+std::string js_quote(const std::string &text)
+{
+    std::string out = "\"";
+    for (unsigned char c : text) {
+        if (c == '"' || c == '\\')
+            out += '\\', out += static_cast<char>(c);
+        else if (c < 0x20 || c == '<' || c == '>') {
+            char esc[8];
+            snprintf(esc, sizeof esc, "\\u%04x", c);
+            out += esc;
+        } else
+            out += static_cast<char>(c);
+    }
+    return out + "\"";
+}
+
+std::string js_property(JSCValue *object, const char *name)
+{
+    JSCValue *v = jsc_value_object_get_property(object, name);
+    std::string out;
+    if (v && jsc_value_is_string(v)) {
+        char *s = jsc_value_to_string(v);
+        out = s ? s : "";
+        g_free(s);
+    }
+    if (v)
+        g_object_unref(v);
+    return out;
+}
+
+void on_login_message(WebKitUserContentManager *ucm, JSCValue *value, gpointer)
+{
+    if (!wisp_setting_int("save_logins", 1) || !value || !jsc_value_is_object(value))
+        return;
+    int i = -1;
+    for (size_t k = 0; k < S.tabs.size(); k++)
+        if (S.tabs[k].ucm == ucm)
+            i = static_cast<int>(k);
+    if (i < 0 || !S.tabs[i].view)
+        return;
+    const char *uri = webkit_web_view_get_uri(S.tabs[i].view);
+    const std::string origin = origin_of(uri ? uri : "");
+    if (origin.rfind("https://", 0) != 0 && origin.rfind("http://", 0) != 0)
+        return;
+    const std::string kind = js_property(value, "kind");
+    if (kind == "save") {
+        const std::string user = js_property(value, "user"), password = js_property(value, "password");
+        if (password.empty() || logins::never(origin) || logins::known(origin, user, password) || S.overlay != Overlay::None)
+            return;
+        S.login_offer = {origin, user, password};
+        S.login_index = 0;
+        S.overlay = Overlay::LoginOffer;
+        S.dirty = true;
+    } else if (kind == "fill") {
+        const std::vector<logins::Login> list = logins::for_origin(origin);
+        if (list.empty())
+            return;
+        const std::string script = "window.__orbiswebFill && window.__orbiswebFill(" + js_quote(list[0].user) + ", " + js_quote(list[0].password) + ")";
+        webkit_web_view_evaluate_javascript(S.tabs[i].view, script.c_str(), -1, LOGIN_WORLD, nullptr, nullptr, nullptr, nullptr);
+        if (i == S.active)
+            toast("Saved login filled in" + std::string(list[0].user.empty() ? "" : " for " + list[0].user) + " (orbisweb://logins)");
+    }
+}
+
+void login_answer(int choice)   // 0 save, 1 not now, 2 never for this site
+{
+    S.overlay = Overlay::None;
+    if (choice == 0) {
+        logins::save(S.login_offer.origin, S.login_offer.user, S.login_offer.password);
+        toast("Login saved for " + page_host(S.login_offer.origin));
+    } else if (choice == 2) {
+        logins::set_never(S.login_offer.origin, true);
+        toast("OrbisWeb won't offer to save logins for " + page_host(S.login_offer.origin) + " (orbisweb://logins)");
+    }
+    S.login_offer = {};
+    S.dirty = true;
+}
+
 void add_page_scripts(WebKitUserContentManager *ucm)
 {
+    // (v1.01) saved logins: OrbisWeb's own script in a world of its own, and its message channel (once a manager)
+    if (wisp_setting_int("save_logins", 1)) {
+        if (!g_object_get_data(G_OBJECT(ucm), "wisp-logins")) {
+            g_object_set_data(G_OBJECT(ucm), "wisp-logins", GINT_TO_POINTER(1));
+            if (webkit_user_content_manager_register_script_message_handler(ucm, "orbiswebLogins", LOGIN_WORLD))
+                g_signal_connect(ucm, "script-message-received::orbiswebLogins", G_CALLBACK(on_login_message), nullptr);
+        }
+        WebKitUserScript *logins_script = webkit_user_script_new_for_world(LOGIN_JS, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, LOGIN_WORLD, nullptr, nullptr);
+        webkit_user_content_manager_add_script(ucm, logins_script);
+        webkit_user_script_unref(logins_script);
+    }
     static const char *const human_checks[] = { "https://challenges.cloudflare.com/*", "https://www.google.com/recaptcha/*",
         "https://www.recaptcha.net/*", "https://*.hcaptcha.com/*", nullptr };
     // (v00.43) keys and focus as pages see them (settings: key_log=0 leaves it out)
@@ -1692,7 +2182,125 @@ void make_view(Tab &tab, WebKitWebView *related)
     g_signal_connect(view, "context-menu", G_CALLBACK(on_context_menu), nullptr);
     g_signal_connect(view, "enter-fullscreen", G_CALLBACK(on_enter_fullscreen), nullptr);
     g_signal_connect(view, "leave-fullscreen", G_CALLBACK(on_leave_fullscreen), nullptr);
+    // (v1.01) find in page's answers
+    WebKitFindController *fc = webkit_web_view_get_find_controller(view);
+    g_signal_connect(fc, "counted-matches", G_CALLBACK(on_find_counted), nullptr);
+    g_signal_connect(fc, "failed-to-find-text", G_CALLBACK(on_find_failed), nullptr);
+    g_signal_connect(fc, "found-text", G_CALLBACK(on_find_found), nullptr);
     platform_set_content_size(tab.wpe, W, content_h());
+}
+
+// (v1.01) A tab with no page yet: its page comes when it is shown (restored tabs, a closed tab reopened). Its
+// session (WebKit's, may be null) is the tab's now.
+int add_sleeping_tab(const std::string &uri, const std::string &title, GBytes *session)
+{
+    Tab tab;
+    tab.ucm = webkit_user_content_manager_new();
+    tab.id = S.next_tab_id++;
+    tab.title = title.empty() ? uri : title;
+    tab.uri = uri;
+    tab.asleep = true;
+    tab.session = session;
+    tab.hidden_at = wisp_seconds();
+    ext::attach_tab(tab.id, tab.ucm);
+    S.tabs.push_back(tab);
+    wisp_log("tab %d (id %d) added asleep: %s", static_cast<int>(S.tabs.size()) - 1, tab.id, uri.c_str());
+    return static_cast<int>(S.tabs.size()) - 1;
+}
+
+void reopen_closed()
+{
+    if (S.closed.empty()) {
+        toast("No closed tab to reopen");
+        return;
+    }
+    ClosedTab closed = S.closed.back();
+    S.closed.pop_back();
+    activate(add_sleeping_tab(closed.uri, closed.title, closed.session));
+}
+
+// (v1.01) What a new tab opens: the tiles page (Settings > General > New tabs show your sites), else the home page
+std::string new_tab_uri()
+{
+    return wisp_setting_int("newtab_page", 1) ? std::string("orbisweb://newtab") : std::string(wisp_setting("home", HOME_DEFAULT));
+}
+
+// --- Open tabs kept across runs (v1.01; Settings > General > Open the last tabs again) -----------------------------
+// /data/Wisp/run/session.tsv: "active\t<n>", then each web tab's address and title. Written within 3 s of a change
+// and when OrbisWeb leaves or restarts; read at the start, the tabs then sleeping until shown.
+
+constexpr const char *SESSION_FILE = WISP_DATA "/run/session.tsv";
+
+void save_session()
+{
+    std::string text;
+    int line = 0, active_line = 0;
+    for (int i = 0; i < static_cast<int>(S.tabs.size()); i++) {
+        const Tab &t = S.tabs[i];
+        if (t.files || t.downloads || t.player || t.uri.empty() || t.uri == "about:blank")
+            continue;
+        if (i == S.active)
+            active_line = line;
+        std::string title = t.title;
+        for (char &c : title)
+            if (c == '\t' || c == '\n' || c == '\r')
+                c = ' ';
+        text += t.uri + "\t" + title + "\n";
+        line++;
+    }
+    text = "active\t" + std::to_string(active_line) + "\n" + text;
+    if (text == S.session_written)
+        return;
+    mkdir(WISP_DATA "/run", 0777);
+    const std::string temp = std::string(SESSION_FILE) + ".new";
+    if (FILE *f = fopen(temp.c_str(), "w")) {
+        fputs(text.c_str(), f);
+        fclose(f);
+        rename(temp.c_str(), SESSION_FILE);
+        S.session_written = text;
+    }
+}
+
+void session_check()
+{
+    static double last = 0;
+    const double now = wisp_seconds();
+    if (now - last < 3)
+        return;
+    last = now;
+    save_session();
+}
+
+// The last run's tabs, asleep; true when there were some
+bool restore_session()
+{
+    FILE *f = fopen(SESSION_FILE, "r");
+    if (!f)
+        return false;
+    char line[8192];
+    int active = 0, count = 0;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *tab = strchr(line, '\t');
+        if (!tab)
+            continue;
+        *tab++ = 0;
+        if (!strcmp(line, "active")) {
+            active = atoi(tab);
+            continue;
+        }
+        if (!line[0] || count >= 30)
+            continue;
+        add_sleeping_tab(line, tab, nullptr);
+        count++;
+    }
+    fclose(f);
+    if (!count)
+        return false;
+    activate(std::clamp(active, 0, count - 1));
+    wisp_log("session: %d tabs of the last run back (asleep until shown)", count);
+    toast(std::to_string(count) + (count == 1 ? " tab" : " tabs") + " of the last run opened again (Settings > General)");
+    return true;
 }
 
 WebKitWebView *new_tab(const std::string &uri, WebKitWebView *related, bool focus)
@@ -1870,6 +2478,9 @@ void sleep_check()
         if (i == S.active || tab.files || tab.asleep || !tab.view || tab.crashed || tab.hidden_at <= 0)
             continue;
         if (tab.uri.empty() || tab.uri.rfind("about:", 0) == 0)
+            continue;
+        // (v1.01) picture in picture's tab, and one playing sound (Settings: Sound from hidden tabs), never sleep
+        if (tab.id == S.pip_id || (wisp_setting_int("background_audio", 1) && webkit_web_view_is_playing_audio(tab.view)))
             continue;
         if (after > 0 && now - tab.hidden_at >= after && !tab.loading) {
             put_to_sleep(i, "hidden long enough");
@@ -2123,15 +2734,21 @@ void activate(int index)
 {
     if (index < 0 || index >= static_cast<int>(S.tabs.size()))
         return;
-    if (index != S.active)
+    if (index != S.active) {
         leave_page_fullscreen();
+        find_end();   // (v1.01: find in page searched the tab that goes)
+    }
     if (S.game_mode && index != S.active)
         set_game_mode(false, "another tab on show");
     if (S.active >= 0 && S.active < static_cast<int>(S.tabs.size()) && S.active != index)
         S.tabs[S.active].hidden_at = wisp_seconds();
     for (int i = 0; i < static_cast<int>(S.tabs.size()); i++)
-        if (i != index)
+        if (i != index) {
             platform_set_active(S.tabs[i].wpe, false);
+            // (v1.01) picture in picture: its page goes on drawing, without the focus
+            if (S.tabs[i].id == S.pip_id && S.tabs[i].wpe)
+                platform_set_visible(S.tabs[i].wpe, true);
+        }
     S.active = index;
     Tab &tab = S.tabs[index];
     if (tab.files) {
@@ -2234,11 +2851,15 @@ void forget_tab(int index)
 {
     if (S.tabs[index].view && S.tabs[index].view == S.page_fullscreen_view)
         page_fullscreen(nullptr, false);
+    if (S.tabs[index].id == S.pip_id)
+        S.pip_id = 0;
+    if (index == S.active)
+        S.find_on = false;   // (its view may be gone already: nothing to tell it)
     S.tabs.erase(S.tabs.begin() + index);
     S.composed_view = nullptr;   // (its view may be freed now, and a new one can take its address)
     if (S.tabs.empty()) {
         S.active = -1;
-        new_tab(wisp_setting("home", HOME_DEFAULT), nullptr, true);
+        new_tab(new_tab_uri(), nullptr, true);
         return;
     }
     if (index < S.active || S.active >= static_cast<int>(S.tabs.size()))
@@ -2277,8 +2898,8 @@ void close_tab(int index)
         const std::string base = std::string(SLEEP_DIR) + "/tab-" + std::to_string(tab.id);
         unlink((base + ".session").c_str());
         unlink((base + ".picture").c_str());
-        if (tab.session)
-            g_bytes_unref(tab.session);
+        remember_closed(tab.uri, tab.title, tab.session);   // (v1.01: its session goes to the closed tabs)
+        tab.session = nullptr;
         if (tab.ucm)
             g_object_unref(tab.ucm);
         ext::detach_tab(tab.id);
@@ -2895,12 +3516,13 @@ void draw_toolbar(int hover)
 
 // (v00.32: the switches that were here - ad blocking, rendering, the JIT, WebAssembly, WebGL, the WebGPU
 // test, page messages - are on the Settings page with every other setting, ui/pages.cpp)
-const char *const MENU_ITEMS[] = { "New tab", "Close tab", "Reload", "Full screen", "Add bookmark", "Bookmarks", "History",
-    "Downloads", "Files", "Extensions", "Settings", "About OrbisWeb", "Restart OrbisWeb", "Leave OrbisWeb" };
+const char *const MENU_ITEMS[] = { "New tab", "Reopen closed tab", "Close tab", "Reload", "Find in page", "Reader view",
+    "Mobile layout", "Picture in picture", "Full screen", "Add bookmark", "Bookmarks", "History", "Downloads", "Files",
+    "Extensions", "Settings", "About OrbisWeb", "Restart OrbisWeb", "Leave OrbisWeb" };
 constexpr int MENU_COUNT = sizeof MENU_ITEMS / sizeof MENU_ITEMS[0];
-constexpr int MENU_W = 520, MENU_ROW = 56;
-enum MenuItem { M_NEW_TAB, M_CLOSE_TAB, M_RELOAD, M_FULLSCREEN, M_BOOKMARK, M_BOOKMARKS, M_HISTORY, M_DOWNLOADS, M_FILES,
-    M_EXTENSIONS, M_SETTINGS, M_ABOUT, M_RESTART, M_LEAVE };
+constexpr int MENU_W = 520, MENU_ROW = 46;
+enum MenuItem { M_NEW_TAB, M_REOPEN, M_CLOSE_TAB, M_RELOAD, M_FIND, M_READER, M_MOBILE, M_PIP, M_FULLSCREEN, M_BOOKMARK,
+    M_BOOKMARKS, M_HISTORY, M_DOWNLOADS, M_FILES, M_EXTENSIONS, M_SETTINGS, M_ABOUT, M_RESTART, M_LEAVE };
 // WebKit built with WebAssembly (CMake: its ENABLE_WEBASSEMBLY; scripts/build-webkit.sh)
 #ifndef WISP_HAVE_WASM
 #define WISP_HAVE_WASM 0
@@ -2916,14 +3538,22 @@ void draw_menu()
             c.fill_round_rect(10, y, MENU_W - 20, MENU_ROW - 6, 10, HOVER);
         const Tab *page = active_tab();
         const bool marked = i == M_BOOKMARK && page && pages::bookmarked(page->uri);
-        c.text(32, y + 34, marked ? "Remove bookmark" : MENU_ITEMS[i], 23, TEXT);
+        std::string label = marked ? "Remove bookmark" : MENU_ITEMS[i];
+        if (i == M_PIP && S.pip_id)
+            label = "End picture in picture";
+        const bool dim = (i == M_REOPEN && S.closed.empty()) || ((i == M_FIND || i == M_READER || i == M_MOBILE) && !page);
+        c.text(32, y + 29, label, 22, dim ? DIM : TEXT);
         std::string value;
         if (i == M_FULLSCREEN)
             value = S.fullscreen ? "On" : "Off";
+        else if (i == M_MOBILE && page)
+            value = site_of(page_host(page->uri)).mobile ? "On" : "Off";
+        else if (i == M_REOPEN && !S.closed.empty())
+            value = std::to_string(S.closed.size());
         else if (marked)
             value = "\xe2\x98\x85";   // (a star: this page is bookmarked)
         if (!value.empty())
-            c.text(MENU_W - 28 - c.text_width(value, 21), y + 34, value, 21, ACCENT);
+            c.text(MENU_W - 28 - c.text_width(value, 21), y + 29, value, 21, ACCENT);
     }
     copy_canvas(c, W - MENU_W - 16, TOOLBAR_H - 4);
 }
@@ -2956,6 +3586,197 @@ void draw_extensions()
         y += EXT_ROW;
     }
     copy_canvas(c, (W - c.width()) / 2, TOOLBAR_H + 40);
+}
+
+// (v1.01) Find in page's bar, at the page's top right
+void draw_find_bar()
+{
+    Canvas c(820, 92);
+    c.fill_round_rect(0, 0, c.width(), c.height(), 16, rgb(0x2b2c30));
+    const std::string count = S.find_count < 0 ? "Searching..." : S.find_count == 0 ? "Not found"
+        : std::to_string(S.find_count) + (S.find_count == 1 ? " match" : S.find_count >= 1000 ? "+ matches" : " matches");
+    c.text(24, 38, "Find: \"" + S.find_text + "\"", 23, TEXT, Weight::Bold, 560);
+    c.text(c.width() - 24 - c.text_width(count, 21), 38, count, 21, S.find_count == 0 ? rgb(0xf28b82) : ACCENT);
+    c.text(24, 74, "D-pad up/down or F3: previous/next   Triangle: new search   Circle: close", 18, DIM);
+    copy_canvas(c, W - c.width() - 24, content_y() + 16);
+}
+
+// (v1.01) The tab list (L3): every tab, Cross shows one, Square closes one
+constexpr int TABS_W = 1100, TABS_ROW = 62, TABS_TOP = 96, TABS_SHOWN = 12;
+
+int tabs_first()
+{
+    const int n = static_cast<int>(S.tabs.size());
+    return std::clamp(S.tabs_index - TABS_SHOWN / 2, 0, std::max(0, n - TABS_SHOWN));
+}
+
+int tab_list_row_at(float x, float y)
+{
+    const int x0 = (W - TABS_W) / 2, y0 = TOOLBAR_H + 20 + TABS_TOP;
+    if (x < x0 || x >= x0 + TABS_W || y < y0)
+        return -1;
+    const int i = tabs_first() + static_cast<int>(y - y0) / TABS_ROW;
+    return i < static_cast<int>(S.tabs.size()) && i < tabs_first() + TABS_SHOWN ? i : -1;
+}
+
+void draw_tab_list()
+{
+    const int n = static_cast<int>(S.tabs.size());
+    S.tabs_index = std::clamp(S.tabs_index, 0, std::max(0, n - 1));
+    const int first = tabs_first(), shown = std::min(n - first, TABS_SHOWN);
+    Canvas c(TABS_W, TABS_TOP + shown * TABS_ROW + 20);
+    c.fill_rect(0, 0, c.width(), c.height(), rgb(0x2b2c30));
+    c.text(32, 50, "Tabs (" + std::to_string(n) + ")", 30, TEXT, Weight::Bold);
+    c.text(32, 82, "Cross: show   Square: close   L3 or Circle: back", 19, DIM);
+    for (int k = 0; k < shown; k++) {
+        const int i = first + k;
+        const Tab &t = S.tabs[i];
+        const int y = TABS_TOP + k * TABS_ROW;
+        if (i == S.tabs_index)
+            c.fill_round_rect(16, y, TABS_W - 32, TABS_ROW - 6, 12, HOVER);
+        std::string note;
+        if (i == S.active)
+            note = "on show";
+        else if (t.id == S.pip_id)
+            note = "picture in picture";
+        else if (t.view && webkit_web_view_is_playing_audio(t.view))
+            note = "playing sound";
+        else if (t.asleep)
+            note = "asleep";
+        c.text(40, y + 27, t.title.empty() ? (t.uri.empty() ? std::string("New tab") : t.uri) : t.title, 21, TEXT, Weight::Bold, 820);
+        c.text(40, y + 50, t.files ? std::string("Files") : t.downloads ? std::string("Downloads") : t.player ? std::string("Player") : t.uri, 16, DIM,
+               Weight::Regular, 820);
+        if (!note.empty())
+            c.text(TABS_W - 40 - c.text_width(note, 17), y + 38, note, 17, ACCENT);
+    }
+    copy_canvas(c, (W - TABS_W) / 2, TOOLBAR_H + 20);
+}
+
+// (v1.01) Save this login? (a page sent a form with a password)
+constexpr int LOGIN_W = 820, LOGIN_ROW = 58, LOGIN_TOP = 150;
+const char *const LOGIN_ROWS[] = { "Save", "Not now", "Never for this site" };
+
+int login_row_at(float x, float y)
+{
+    const int x0 = (W - LOGIN_W) / 2, y0 = 260 + LOGIN_TOP;
+    if (x < x0 || x >= x0 + LOGIN_W || y < y0)
+        return -1;
+    const int i = static_cast<int>(y - y0) / LOGIN_ROW;
+    return i < 3 ? i : -1;
+}
+
+void draw_login_offer()
+{
+    Canvas c(LOGIN_W, LOGIN_TOP + 3 * LOGIN_ROW + 24);
+    c.fill_round_rect(0, 0, c.width(), c.height(), 18, rgb(0x2b2c30));
+    c.text(32, 52, "Save the login for " + page_host(S.login_offer.origin) + "?", 27, TEXT, Weight::Bold, LOGIN_W - 64);
+    c.text(32, 92, S.login_offer.user.empty() ? std::string("(no user name)") : S.login_offer.user, 21, TEXT, Weight::Regular, LOGIN_W - 64);
+    c.text(32, 126, "Kept on this console; filled in the next time (orbisweb://logins lists them)", 18, DIM);
+    for (int i = 0; i < 3; i++) {
+        const int y = LOGIN_TOP + i * LOGIN_ROW;
+        if (i == S.login_index)
+            c.fill_round_rect(16, y, LOGIN_W - 32, LOGIN_ROW - 6, 12, HOVER);
+        c.text(40, y + 36, LOGIN_ROWS[i], 23, i == 0 ? ACCENT : TEXT, i == 0 ? Weight::Bold : Weight::Regular);
+    }
+    copy_canvas(c, (W - LOGIN_W) / 2, 260);
+}
+
+// (v1.01) Picture in picture: the tab's page, small, at the bottom right over the others. Its place on screen,
+// for a click on it (the tab comes back)
+struct PipBox {
+    int x = 0, y = 0, w = 0, h = 0;
+    bool shown = false;
+    uint64_t serial = 0;
+};
+PipBox g_pip;
+
+int pip_index()
+{
+    return S.pip_id ? index_of_id(S.pip_id) : -1;
+}
+
+void overlay_rows(int y0, int y1);
+
+void draw_pip()
+{
+    g_pip.shown = false;
+    const int i = pip_index();
+    if (i < 0 || i == S.active || !S.tabs[i].wpe)
+        return;
+    Frame f;
+    if (!platform_frame(S.tabs[i].wpe, f) || f.width <= 0 || f.height <= 0)
+        return;
+    const int w = 512, h = std::min(320, w * f.height / f.width);
+    const int x0 = W - w - 28, y0 = H - h - 28;
+    overlay_rows(y0 - 3, y0 + h + 3);
+    for (int y = -3; y < h + 3; y++) {
+        uint32_t *dst = &S.compose[static_cast<size_t>(y0 + y) * W];
+        if (y < 0 || y >= h) {
+            std::fill_n(dst + x0 - 3, w + 6, 0xff8ab4f8u);
+            continue;
+        }
+        dst[x0 - 3] = dst[x0 - 2] = dst[x0 - 1] = dst[x0 + w] = dst[x0 + w + 1] = dst[x0 + w + 2] = 0xff8ab4f8u;
+        const int sy = y * f.height / h;
+        const uint32_t *src = reinterpret_cast<const uint32_t *>(f.pixels + static_cast<size_t>(sy) * f.stride);
+        for (int x = 0; x < w; x++)
+            dst[x0 + x] = src[x * f.width / w] | 0xff000000u;
+    }
+    g_pip = {x0, y0, w, h, true, f.serial};
+}
+
+bool pip_hit(float x, float y)
+{
+    return g_pip.shown && x >= g_pip.x && x < g_pip.x + g_pip.w && y >= g_pip.y && y < g_pip.y + g_pip.h;
+}
+
+void toggle_pip()
+{
+    Tab *tab = active_tab();
+    if (S.pip_id) {
+        const int i = pip_index();
+        S.pip_id = 0;
+        if (i >= 0 && i != S.active)
+            platform_set_active(S.tabs[i].wpe, false);
+        toast("Picture in picture ended");
+        return;
+    }
+    if (!tab) {
+        toast("Picture in picture works on a web page");
+        return;
+    }
+    S.pip_id = tab->id;
+    // (v1.01 fix) the corner shows at once: the tab shown before this one comes up, or a new tab when it was the
+    // only one (on its own tab nothing changed, and the menu met next was taken for a broken feature)
+    int back_to = -1;
+    for (int i = 0; i < static_cast<int>(S.tabs.size()); i++)
+        if (i != S.active && (back_to < 0 || S.tabs[i].hidden_at > S.tabs[back_to].hidden_at))
+            back_to = i;
+    if (back_to >= 0)
+        activate(back_to);
+    else
+        new_tab(new_tab_uri(), nullptr, true);
+    toast("Picture in picture: the page stays in this corner (click it to go back to it; OPTIONS to end it)");
+}
+
+// (v1.01) The mobile layout for the page's site: on or off, then the page again
+void toggle_mobile()
+{
+    Tab *tab = active_tab();
+    const std::string host = tab ? page_host(tab->uri) : std::string();
+    if (host.empty()) {
+        toast("The mobile layout is for a web page");
+        return;
+    }
+    load_sites();
+    Site &site = g_sites[host];
+    site.mobile = !site.mobile;
+    save_sites();
+    if (!S.mobile_settings)
+        sync_mobile_settings();
+    webkit_web_view_set_settings(tab->view, site.mobile ? S.mobile_settings : S.settings);
+    g_object_set_data(G_OBJECT(tab->view), "wisp-agent-reload", GINT_TO_POINTER(1));
+    webkit_web_view_reload(tab->view);
+    toast(std::string(site.mobile ? "Mobile layout for " : "Desktop layout for ") + host);
 }
 
 void draw_status_line(const std::string &text, int y, Color color)
@@ -3262,8 +4083,16 @@ void compose(const shell::Input &in)
         memcpy(&S.compose[static_cast<size_t>(fy) * W], S.dm_pixels.data(), S.dm_pixels.size() * 4);
         overlay_rows(fy, fy + fh);
     }
+    // (v1.01) picture in picture, then find in page's bar
+    draw_pip();
+    if (S.find_on && tab && S.overlay == Overlay::None)
+        draw_find_bar();
     if (S.overlay == Overlay::Menu)
         draw_menu();
+    else if (S.overlay == Overlay::Tabs)
+        draw_tab_list();
+    else if (S.overlay == Overlay::LoginOffer)
+        draw_login_offer();
     else if (S.overlay == Overlay::Extensions)
         draw_extensions();
     else if (S.overlay == Overlay::Context)
@@ -3300,6 +4129,11 @@ void compose(const shell::Input &in)
         platform_frame_shown(tab->wpe);
     if (S.popup_wpe)
         platform_frame_shown(S.popup_wpe);
+    if (g_pip.shown) {   // (v1.01: picture in picture's page draws its next frame)
+        const int i = pip_index();
+        if (i >= 0 && S.tabs[i].wpe)
+            platform_frame_shown(S.tabs[i].wpe);
+    }
     S.dirty = false;
 }
 
@@ -3787,7 +4621,14 @@ void zoom(int step)
             }
     }
     webkit_web_view_set_zoom_level(tab->view, next);
-    toast("Zoom " + std::to_string(static_cast<int>(std::lround(next * 100))) + "%");
+    // (v1.01) kept for the site: its pages open at this zoom
+    const std::string host = page_host(tab->uri);
+    if (!host.empty()) {
+        load_sites();
+        g_sites[host].zoom = std::fabs(next - 1.0) < 0.001 ? 0 : next;
+        save_sites();
+    }
+    toast("Zoom " + std::to_string(static_cast<int>(std::lround(next * 100))) + "%" + (host.empty() ? "" : " for " + host));
 }
 
 // A desktop browser's shortcuts; true: taken (the page does not get the key)
@@ -3801,7 +4642,16 @@ bool shortcut(const shell::KeyEvent &key)
     if (ctrl && !alt) {
         switch (key.vkey) {
         case 'L': edit_start(); return true;
-        case 'T': new_tab(wisp_setting("home", HOME_DEFAULT), nullptr, true); edit_start(); return true;
+        case 'T':
+            if (shift) {   // (v1.01) Ctrl+Shift+T: the tab closed last
+                reopen_closed();
+                return true;
+            }
+            new_tab(new_tab_uri(), nullptr, true);
+            edit_start();
+            return true;
+        case 'F': find_ask(); return true;     // (v1.01) find in page
+        case 'G': find_step(shift); return true;
         case 'W': close_tab(S.active); return true;
         case 'R':
             reload(tab, shift);
@@ -3831,6 +4681,12 @@ bool shortcut(const shell::KeyEvent &key)
     }
     if (!ctrl && !alt) {
         switch (key.vkey) {
+        case 0x72:   // F3, Shift+F3: find in page's next and previous (v1.01)
+            if (S.find_on)
+                find_step(shift);
+            else
+                find_ask();
+            return true;
         case 0x74: reload(tab); return true;                                    // F5
         case 0x75: edit_start(); return true;                                   // F6
         case 0x7A:   // F11 (or out of a page's own fullscreen)
@@ -3839,7 +4695,11 @@ bool shortcut(const shell::KeyEvent &key)
             else
                 set_fullscreen(!S.fullscreen);
             return true;
-        case 0x1B:   // Esc: out of a page's fullscreen; else it stops a load, and the page gets it too
+        case 0x1B:   // Esc: find in page's bar closes; out of a page's fullscreen; else it stops a load, and the page gets it too
+            if (S.find_on) {
+                find_end();
+                return true;
+            }
             if (S.page_fullscreen_view) {
                 leave_page_fullscreen();
                 return true;
@@ -3863,7 +4723,8 @@ void run_state(const char *state)
     }
 }
 
-void check_last_run()
+// How the last run ended: "running" (closed from the PS4's menu, crashed or stopped), "restart", "ended", "" (none)
+std::string check_last_run()
 {
     char state[16] = {};
     if (FILE *f = fopen(WISP_DATA "/run/state", "r")) {
@@ -3871,9 +4732,11 @@ void check_last_run()
             state[0] = 0;
         fclose(f);
     }
+    state[strcspn(state, "\r\n")] = 0;
     if (!strncmp(state, "running", 7))
         wisp_log("the last run did not end through the menu: closed from the PS4's menu, or it crashed or stopped (its logs: *.prev.log)");
     run_state("running");
+    return state;
 }
 
 // Starts Wisp again, as the GPU setting is read at the start: the web and network processes end first,
@@ -3881,7 +4744,8 @@ void check_last_run()
 void restart()
 {
     wisp_log("restarting (menu)");
-    run_state("ended");
+    save_session();
+    run_state("restart");   // (v1.01: the next start opens these tabs again, Settings > General)
     dm::stop();   // (aria2's unfinished downloads into its session file: they go on after the restart)
     wisp_end_all_local();
     fflush(nullptr);
@@ -4001,6 +4865,11 @@ void apply_setting(const std::string &key)
         apply_webgpu_feature();
     else if (key == "gamepad_declined")
         load_gamepad_declined();
+    else if (key == "upload_server")
+        upload_server::apply([](const std::string &text) { toast(text); });
+    // (v1.01) the mobile layout's settings follow every change
+    if (S.mobile_settings)
+        sync_mobile_settings();
     S.dirty = S.toolbar_dirty = true;
 }
 
@@ -4026,9 +4895,14 @@ void menu_choose(int item)
     S.overlay = Overlay::None;
     Tab *tab = active_tab();
     switch (item) {
-    case M_NEW_TAB: new_tab(wisp_setting("home", HOME_DEFAULT), nullptr, true); break;
+    case M_NEW_TAB: new_tab(new_tab_uri(), nullptr, true); break;
+    case M_REOPEN: reopen_closed(); break;
     case M_CLOSE_TAB: close_tab(S.active); break;
     case M_RELOAD: reload(tab); break;
+    case M_FIND: find_ask(); break;
+    case M_READER: reader_view(); break;
+    case M_MOBILE: toggle_mobile(); break;
+    case M_PIP: toggle_pip(); break;
     case M_FULLSCREEN:
         if (S.page_fullscreen_view)
             leave_page_fullscreen();
@@ -4037,7 +4911,7 @@ void menu_choose(int item)
         break;
     case M_FILES: open_files_tab(""); break;
     case M_DOWNLOADS: open_downloads_tab(); break;
-    case M_EXTENSIONS: S.overlay = Overlay::Extensions; S.ext_index = 0; break;
+    case M_EXTENSIONS: open_own_page(pages::EXTENSIONS_URI); break;   // (v1.01: the extension manager's page)
     case M_BOOKMARK: {
         // the page on show into the bookmarks, or out when it is in them (v00.32)
         const std::string uri = tab ? tab->uri : std::string();
@@ -4056,8 +4930,19 @@ void menu_choose(int item)
         restart();
         break;
     case M_ABOUT: open_own_page("orbisweb://about"); break;
-    case M_LEAVE:
+    case M_LEAVE: {
+        // (v1.01 fix) a second press within 4 s: one press closed OrbisWeb with no question
+        static double armed = 0;
+        if (wisp_seconds() - armed > 4) {
+            armed = wisp_seconds();
+            S.overlay = Overlay::Menu;
+            S.menu_index = M_LEAVE;
+            toast("Choose Leave OrbisWeb again to close it");
+            break;
+        }
+    }
         wisp_log("leaving (menu)");
+        save_session();
         run_state("ended");
         dm::stop();
         ps4_kit_exit(0);
@@ -4073,7 +4958,7 @@ void toolbar_click(int item)
     } else if (item >= 400) {
         open_extension_popup(item - 400);
     } else if (item >= 300) {
-        new_tab(wisp_setting("home", HOME_DEFAULT), nullptr, true);
+        new_tab(new_tab_uri(), nullptr, true);
     } else if (item >= 200) {
         close_tab(item - 200);
     } else if (item >= 100) {
@@ -4170,6 +5055,33 @@ void handle_input(const shell::Input &in, float dt)
             S.dirty = true;
         }
         return;
+    }
+
+    // (v1.01) the controller's shortcuts on every tab: L3 the tab list, R3 the zoom back to 100%, two fingers on
+    // the touch pad (a swipe right: Back, left: Forward; a pinch: zoom); a click on picture in picture shows its tab
+    if ((in.pressed & shell::BTN_L3) && S.overlay == Overlay::None) {
+        S.overlay = Overlay::Tabs;
+        S.tabs_index = std::max(0, S.active);
+        S.dirty = true;
+        return;
+    }
+    if ((in.pressed & shell::BTN_CLICK) && S.overlay == Overlay::None && pip_hit(in.x, in.y)) {
+        const int i = pip_index();
+        S.pip_id = 0;
+        if (i >= 0)
+            activate(i);
+        return;
+    }
+    if (S.overlay == Overlay::None) {
+        Tab *page = active_tab();
+        if ((in.pressed & shell::BTN_R3) && page)
+            zoom(0);
+        if (in.pinch && page)
+            zoom(in.pinch);
+        if (in.swipe > 0 && page && webkit_web_view_can_go_back(page->view))
+            webkit_web_view_go_back(page->view);
+        else if (in.swipe < 0 && page && webkit_web_view_can_go_forward(page->view))
+            webkit_web_view_go_forward(page->view);
     }
 
     static int last_hover = -2;
@@ -4321,6 +5233,44 @@ void handle_input(const shell::Input &in, float dt)
                 context_activate(S.ctx_index);
             return;
         }
+        if (S.overlay == Overlay::LoginOffer) {   // (v1.01) save this login?
+            const int at = login_row_at(in.x, in.y);
+            if (in.moved && at >= 0 && at != S.login_index)
+                S.login_index = at, S.dirty = true;
+            if (up)
+                S.login_index = (S.login_index + 2) % 3, S.dirty = true;
+            if (down)
+                S.login_index = (S.login_index + 1) % 3, S.dirty = true;
+            if (close)
+                login_answer(1);
+            else if ((in.pressed & shell::BTN_CLICK) && at >= 0)
+                login_answer(at);
+            else if ((in.pressed & shell::BTN_CLICK) || lkey == LIST_TAKE)
+                login_answer(S.login_index);
+            return;
+        }
+        if (S.overlay == Overlay::Tabs) {   // (v1.01) the tab list (L3)
+            const int n = static_cast<int>(S.tabs.size());
+            const int at = tab_list_row_at(in.x, in.y);
+            if (in.moved && at >= 0 && at != S.tabs_index)
+                S.tabs_index = at, S.dirty = true;
+            if (up && n)
+                S.tabs_index = (S.tabs_index + n - 1) % n, S.dirty = true;
+            if (down && n)
+                S.tabs_index = (S.tabs_index + 1) % n, S.dirty = true;
+            if (close || (in.pressed & shell::BTN_L3)) {
+                S.overlay = Overlay::None, S.dirty = true;
+            } else if ((in.pressed & shell::BTN_CLICK) || lkey == LIST_TAKE) {
+                // (Cross on a row shows it; elsewhere the row chosen with the D-pad)
+                const int pick = (in.pressed & shell::BTN_CLICK) && at >= 0 ? at : S.tabs_index;
+                S.overlay = Overlay::None;
+                activate(pick);
+            } else if ((in.pressed & shell::BTN_MENU) && !(in.pressed & shell::BTN_MOUSE_RIGHT) && S.tabs_index < n) {
+                close_tab(S.tabs_index);
+                S.dirty = true;
+            }
+            return;
+        }
         if (close)
             S.overlay = Overlay::None, S.dirty = true;
         else if (S.overlay == Overlay::Addresses) {
@@ -4348,10 +5298,11 @@ void handle_input(const shell::Input &in, float dt)
             const int at = menu_item_at(in.x, in.y);
             if (in.moved && at >= 0 && at != S.menu_index)
                 S.menu_index = at, S.dirty = true;
-            if (up)
-                S.menu_index = (S.menu_index + MENU_COUNT - 1) % MENU_COUNT, S.dirty = true;
-            if (down)
-                S.menu_index = (S.menu_index + 1) % MENU_COUNT, S.dirty = true;
+            // (v1.01 fix) no wrapping: up on the first row went straight to Leave OrbisWeb
+            if (up && S.menu_index > 0)
+                S.menu_index--, S.dirty = true;
+            if (down && S.menu_index + 1 < MENU_COUNT)
+                S.menu_index++, S.dirty = true;
             if (in.pressed & shell::BTN_CLICK)
                 menu_choose(at >= 0 ? at : (hover == 5 ? -1 : S.menu_index));
             else if (lkey == LIST_TAKE)
@@ -4448,12 +5399,18 @@ void handle_input(const shell::Input &in, float dt)
         webkit_web_view_go_back(tab->view);
     if ((in.pressed & shell::BTN_MOUSE_FORWARD) && tab && webkit_web_view_can_go_forward(tab->view))
         webkit_web_view_go_forward(tab->view);
+    // (v1.01) find in page's bar: Circle closes it, Triangle searches anew, the D-pad's up/down step (below)
+    const bool finding = S.find_on && tab;
     // Circle: Back, or out of a page's fullscreen (v00.36)
-    if ((in.pressed & shell::BTN_BACK) && S.page_fullscreen_view)
+    if (finding && (in.pressed & shell::BTN_BACK))
+        find_end();
+    else if ((in.pressed & shell::BTN_BACK) && S.page_fullscreen_view)
         leave_page_fullscreen();
     else if (in.pressed & shell::BTN_BACK && tab && webkit_web_view_can_go_back(tab->view))
         webkit_web_view_go_back(tab->view);
-    if (in.pressed & shell::BTN_SWITCH)
+    if (finding && (in.pressed & shell::BTN_SWITCH))
+        find_ask();
+    else if (in.pressed & shell::BTN_SWITCH)
         open_address_keyboard();
     if (in.pressed & shell::BTN_START) {
         S.overlay = Overlay::Menu;
@@ -4479,10 +5436,17 @@ void handle_input(const shell::Input &in, float dt)
         scroll_x = scroll;
         scroll = 0;
     }
-    if (in.repeat & shell::BTN_DOWN)
-        scroll += content_h() / 3.0;
-    if (in.repeat & shell::BTN_UP)
-        scroll -= content_h() / 3.0;
+    if (finding) {   // (v1.01: the D-pad steps through find in page's matches while its bar is up)
+        if (in.repeat & shell::BTN_DOWN)
+            find_step(false);
+        if (in.repeat & shell::BTN_UP)
+            find_step(true);
+    } else {
+        if (in.repeat & shell::BTN_DOWN)
+            scroll += content_h() / 3.0;
+        if (in.repeat & shell::BTN_UP)
+            scroll -= content_h() / 3.0;
+    }
     if ((scroll != 0 || scroll_x != 0) && over_page)
         page_scroll(in.x, in.y, scroll_x, scroll);
     else if (scroll != 0 || scroll_x != 0)
@@ -4521,6 +5485,13 @@ gboolean frame(gpointer)
         S.dirty = true;
     if (S.popup_wpe)
         S.dirty = true;   // (popups are small: redrawn every frame while open)
+    // (v1.01) picture in picture's page drew a new frame; the open tabs into the session file now and then
+    if (const int pip = pip_index(); pip >= 0 && pip != S.active && S.tabs[pip].wpe) {
+        Frame pf;
+        if (platform_frame(S.tabs[pip].wpe, pf) && pf.serial != g_pip.serial)
+            S.dirty = true;
+    }
+    session_check();
     if (files::visible() && files::dirty())
         S.dirty = true;
     if (dm::dirty())   // (every frame: the engine's news, its toasts, go out from here)
@@ -4840,8 +5811,57 @@ void setup_webkit()
         ext::set_adblock(on);
         S.ext_buttons_dirty = S.toolbar_dirty = true;
     };
+    // (v1.01) the extension manager's page
+    pages_host.extensions = [] {
+        std::vector<pages::Host::Extension> out;
+        for (const ext::Info &i : ext::list()) {
+            pages::Host::Extension e;
+            e.id = i.id;
+            e.name = i.name;
+            e.version = i.version;
+            e.description = i.description;
+            e.kind = i.kind;
+            e.error = i.error;
+            e.manifest_version = i.manifest_version;
+            e.enabled = i.enabled;
+            e.permissions = i.permissions;
+            if (!i.options_page.empty())
+                e.options_url = "chrome-extension://" + i.id + "/" + (i.options_page[0] == '/' ? i.options_page.substr(1) : i.options_page);
+            if (!i.icon.empty() && i.icon.rfind(i.dir + "/", 0) == 0)
+                e.icon_url = "chrome-extension://" + i.id + "/" + i.icon.substr(i.dir.size() + 1);
+            out.push_back(e);
+        }
+        return out;
+    };
+    pages_host.extension_enable = [](const std::string &id, bool on) {
+        ext::set_enabled(id, on);
+        S.ext_buttons_dirty = S.toolbar_dirty = S.dirty = true;
+    };
+    pages_host.extension_remove = [](const std::string &id) {
+        ext::uninstall(id);
+        S.ext_buttons_dirty = S.toolbar_dirty = S.dirty = true;
+    };
+    pages_host.extension_install = [](const std::string &path) {
+        const std::string error = ext::install(path);
+        if (error.empty())
+            S.ext_buttons_dirty = S.toolbar_dirty = S.dirty = true;
+        return error;
+    };
+    pages_host.extension_install_url = [](const std::string &url) {
+        std::string package = store_package(url);   // (a store's page: its package)
+        if (package.empty())
+            package = url;
+        if (WebKitDownload *download = webkit_network_session_download_uri(S.session, package.c_str())) {
+            g_object_set_data(G_OBJECT(download), "wisp-install", GINT_TO_POINTER(1));
+            g_object_unref(download);
+            toast("Getting the extension...");
+        }
+    };
     pages::init(pages_host);
     apply_cookie_policy();
+    // (v1.01) the mobile layout's settings, a copy of these; the file page for a PC when it is on
+    sync_mobile_settings();
+    upload_server::apply([](const std::string &text) { toast(text); });
 }
 
 // Whether a page shows a local file: pictures and pages by their names, anything else when it is text (no
@@ -4990,7 +6010,7 @@ void probe_ipc()
 
 void browser_run()
 {
-    check_last_run();
+    const std::string last_run = check_last_run();
     if (!shell::screen_open())
         wisp_log("no screen: VideoOut did not open");
     // the app's GPU address space goes to the web process (the UI draws on the CPU)
@@ -5007,7 +6027,11 @@ void browser_run()
         closedir(dir);
     }
     setup_webkit();
-    new_tab(wisp_setting("home", HOME_DEFAULT), nullptr, true);
+    // (v1.01) the last run's tabs again (Settings > General > Open the last tabs again), else the home page
+    const std::string restore = wisp_setting("restore_tabs", "crash");
+    const bool want_restore = restore == "always" || (restore == "crash" && (last_run == "running" || last_run == "restart"));
+    if (!want_restore || !restore_session())
+        new_tab(wisp_setting("home", HOME_DEFAULT), nullptr, true);
 
     S.loop = g_main_loop_new(nullptr, FALSE);
     // frames after the TV's vblank (no waiting for flips on the main loop, which also carries WebKit's

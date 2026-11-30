@@ -58,6 +58,10 @@ uint32_t last_mouse_buttons = 0;
 float repeat_wait = 0;
 bool finger = false;
 float finger_x = 0, finger_y = 0;
+// (OrbisWeb v1.01) two fingers: where the gesture started (their middle and their distance), and whether
+// its swipe was told already (one a gesture; a pinch is told each time it grows or shrinks by a third)
+bool two = false, two_swiped = false;
+float two_x = 0, two_dist = 0;
 float pointer_gain = 1.6f;  // the mouse's counts to pixels (Settings: speed 10 of 20)
 PadState pad_state;         // the controller as read last (input_pad)
 bool pad_ui = true;         // the controller drives the pointer and Input's buttons (input_pad_to_ui)
@@ -159,6 +163,8 @@ const Input &input_poll(float dt) {
     state.scroll = 0;
     state.scroll_x = 0;
     state.pad = false;
+    state.swipe = 0;
+    state.pinch = 0;
 
     OrbisPadData data{};
     const bool pad_read = pad >= 0 && scePadReadState(pad, &data) == 0 && data.connected;
@@ -191,6 +197,8 @@ const Input &input_poll(float dt) {
         if (b & ORBIS_PAD_BUTTON_DOWN) held |= BTN_DOWN;
         if (b & ORBIS_PAD_BUTTON_LEFT) held |= BTN_LEFT;
         if (b & ORBIS_PAD_BUTTON_RIGHT) held |= BTN_RIGHT;
+        if (b & ORBIS_PAD_BUTTON_L3) held |= BTN_L3;
+        if (b & ORBIS_PAD_BUTTON_R3) held |= BTN_R3;
         last_pad_buttons = b;
 
         // left stick: up to ~1500 px/s, gently near the middle for aiming at small things
@@ -202,8 +210,32 @@ const Input &input_poll(float dt) {
         const float ry = axis(data.rightStick.y);
         state.scroll += ry * std::fabs(ry) * 25.f * dt;
 
-        // the touch pad as a laptop's: the finger's movement moves the pointer
-        if (data.touch.fingers > 0) {
+        // two fingers (v1.01): a swipe sideways, or a pinch, and no pointer movement meanwhile
+        if (data.touch.fingers >= 2) {
+            const float ax = data.touch.touch[0].x, ay = data.touch.touch[0].y;
+            const float bx = data.touch.touch[1].x, by = data.touch.touch[1].y;
+            const float mid = (ax + bx) / 2, dist = std::max(1.f, std::hypot(ax - bx, ay - by));
+            if (!two) {
+                two = true;
+                two_swiped = false;
+                two_x = mid;
+                two_dist = dist;
+            } else {
+                if (!two_swiped && std::fabs(mid - two_x) > 380) {
+                    state.swipe = mid > two_x ? 1 : -1;
+                    two_swiped = true;
+                }
+                if (dist > two_dist * 1.35f) {
+                    state.pinch = 1;
+                    two_dist = dist;
+                } else if (dist < two_dist * 0.74f) {
+                    state.pinch = -1;
+                    two_dist = dist;
+                }
+            }
+            finger = false;
+        } else if (data.touch.fingers > 0) {
+            two = false;
             const float fx = data.touch.touch[0].x, fy = data.touch.touch[0].y;
             if (finger) {
                 dx += (fx - finger_x) * 1.1f;
@@ -214,6 +246,7 @@ const Input &input_poll(float dt) {
             finger_y = fy;
         } else {
             finger = false;
+            two = false;
         }
     }
 

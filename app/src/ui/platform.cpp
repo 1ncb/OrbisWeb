@@ -680,6 +680,12 @@ void platform_leave_fullscreen(WPEView *view)
         wpe_toplevel_unfullscreen(toplevel);
 }
 
+void platform_set_visible(WPEView *view, bool visible)
+{
+    if (view)
+        wpe_view_set_visible(view, visible);
+}
+
 void platform_set_active(WPEView *view, bool active)
 {
     if (!view)

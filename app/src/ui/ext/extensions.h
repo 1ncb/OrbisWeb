@@ -49,6 +49,9 @@ struct Info {
     std::string badge_text;
     uint32_t badge_color = 0xffd93025;   // RGBA
     std::string error;                   // why it isn't running, if it isn't
+    // (v1.01) the extension manager's details: "Firefox" (a gecko id) or "Chrome", and what it asks for
+    std::string kind;
+    std::vector<std::string> permissions;
 };
 
 // Once, after the web context exists: the scheme, the stores, every installed extension

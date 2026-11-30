@@ -6,29 +6,45 @@
 // Delete moves things to the Recycle Bin (Restore puts them back); Shift+Delete, "Delete for good" and
 // anything with no bin ask first and delete for good. Archives (files/archives.h) open as folders, as
 // Windows opens a compressed folder: Extract All, Extract here, Compress to ZIP / 7z.
+// The list is shown as Details (rows under columns) or Large icons (tiles: a picture's thumbnail or a
+// big icon over the name), for the run: the command bar's View, or View in the menu on empty space.
+// Text files open in Files' own editor (line numbers, a caret; saved through a file next to it renamed
+// over it, its line endings kept). Properties of one file adds its SHA-256 and MD5.
 //
 // The controller (the browser draws the pointer):
 //   Cross               clicks; twice on an entry opens it: a folder here, an archive as a folder, a
-//                       file through open_file (one inside an archive taken out first)
-//   Square              the menu for what's under the pointer (Open, Extract All / Extract here, Cut,
-//                       Copy, Paste into folder, Compress to ZIP / 7z, Rename, Delete, Delete for good,
-//                       Properties; on empty space Sort by, Refresh, Paste, New folder, New text
-//                       document, Select all / none, Invert selection, Properties; in the Recycle Bin
-//                       Restore, Delete for good, Restore all items, Empty Recycle Bin)
+//                       text file (under 2 MB, not in an archive) in the editor, another file through
+//                       open_file (one inside an archive taken out first)
+//   Square              the menu for what's under the pointer (Open, Open in browser (a text file),
+//                       Extract All / Extract here, Cut, Copy, Paste into folder, Compress to ZIP / 7z,
+//                       Rename, Delete, Delete for good, Properties; on empty space Sort by, View,
+//                       Refresh, Paste, New folder, New text document, Select all / none, Invert
+//                       selection, Properties; in the Recycle Bin Restore, Delete for good, View,
+//                       Restore all items, Empty Recycle Bin)
 //   Circle              closes the dialog or the menu, else ends typing in place, else clears a
 //                       search, else goes up a folder; at This PS4 (the list of places: the top) it
 //                       closes Files
 //   Triangle            the address bar: a folder to go to, typed on the PS4's keyboard
 //   D-pad up / down     moves the selection and the pointer with it (Cross twice then opens it); in
-//                       the menu or a dialog, steps through its items
-//   D-pad left / right  Back and Forward
+//                       the menu or a dialog, steps through its items; Large icons: a row of tiles
+//   D-pad left / right  Back and Forward; Large icons: the tile before / after
 //   right stick, wheel  scroll the list
 //   OPTIONS, L1, R1     never used by Files: left to the browser
+// In the editor:
+//   Cross               on a line: the caret there; without a USB keyboard (or twice) the whole line
+//                       typed again on the PS4's keyboard ("Line N")
+//   Triangle            the caret's line typed on the PS4's keyboard
+//   Square              its menu: Save, Insert line below, Delete line, Close
+//   Circle              closes it (with changes: Save / Don't save / Cancel)
+//   D-pad               moves the caret (up / down a line), the pointer onto its line
+//   right stick, wheel  scroll
 // A USB keyboard works as in Explorer: arrows, Page Up/Down, Home, End, Enter, Backspace (Back),
 // Delete, F2 (rename), F3 or Ctrl+F (search), F5, Escape, Ctrl+A/C/X/V, Ctrl+Shift+N (new folder),
 // Ctrl+L or Alt+D (address), Alt+Left/Right/Up, the menu key, Ctrl+W or Alt+F4 (closes Files); letters
-// jump to names. While one is connected, names, the address and searches are typed in place instead
-// of on the PS4's keyboard.
+// jump to names; Large icons: Left / Right move between tiles. While one is connected, names, the
+// address and searches are typed in place instead of on the PS4's keyboard. In the editor: typing,
+// Enter, Tab, Backspace, Delete, arrows, Home / End, Page Up / Down, Ctrl+Home / End, Ctrl+S (save),
+// Escape or Ctrl+W (close), the menu key (its menu).
 #pragma once
 
 #include <functional>

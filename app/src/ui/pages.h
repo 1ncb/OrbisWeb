@@ -25,6 +25,18 @@ struct Host {
     std::function<void()> webgpu_test;        // the WebGPU self-test (sets it up and restarts)
     std::function<bool()> adblock;            // ad blocking on (the extensions layer keeps it)
     std::function<void(bool)> set_adblock;
+    // (v1.01) the extension manager (orbisweb://extensions)
+    struct Extension {
+        std::string id, name, version, description, kind, error, options_url, icon_url;
+        int manifest_version = 2;
+        bool enabled = true;
+        std::vector<std::string> permissions;
+    };
+    std::function<std::vector<Extension>()> extensions;
+    std::function<void(const std::string &id, bool on)> extension_enable;
+    std::function<void(const std::string &id)> extension_remove;
+    std::function<std::string(const std::string &path)> extension_install;   // "" or why not
+    std::function<void(const std::string &url)> extension_install_url;       // a package or a store page, downloaded then installed
 };
 void init(const Host &host);
 
@@ -53,5 +65,6 @@ constexpr const char *SETTINGS_URI = "orbisweb://settings";
 constexpr const char *HISTORY_URI = "orbisweb://history";
 constexpr const char *BOOKMARKS_URI = "orbisweb://bookmarks";
 constexpr const char *COOKIES_URI = "orbisweb://cookies";
+constexpr const char *EXTENSIONS_URI = "orbisweb://extensions";
 
 } // namespace wisp::pages
