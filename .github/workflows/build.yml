@@ -11,12 +11,17 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y wget gpg
-          wget -qO- http://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          sudo apt-get install -y wget gpg ca-certificates cmake ninja-build meson pkg-config python3-pip python3-venv bison flex gperf ruby unifdef libglib2.0-dev-bin glslang-tools dotnet-sdk-8.0
+          wget -qO- "http://apt.llvm.org/llvm-snapshot.gpg.key" | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          wget -qO- "https://pacbrew.github.io/pacbrew-repo/pacbrew-repo.gpg" | sudo gpg --dearmor -o /usr/share/keyrings/pacbrew.gpg
+          echo "deb [signed-by=/usr/share/keyrings/pacbrew.gpg] https://pacbrew.github.io/pacbrew-repo noble main" | sudo tee /etc/apt/sources.list.d/pacbrew.list
           sudo apt-get update
-          sudo apt-get install -y clang-22 lld-22 llvm-22 cmake ninja-build meson pkg-config python3-pip bison flex gperf ruby unifdef libglib2.0-dev-bin
-          for b in clang clang++ lld ld.lld llvm-ar llvm-objcopy llvm-nm llvm-ranlib llvm-strip; do sudo ln -sf /usr/bin/$b-22 /usr/local/bin/$b; sudo ln -sf /usr/bin/$b-22 /usr/local/bin/$b-21; done
+          sudo apt-get install -y clang-22 lld-22 llvm-22 ps4-openorbis ps4-zlib ps4-libpng ps4-openssl
+          for b in clang clang++ lld ld.lld llvm-ar llvm-objcopy llvm-nm llvm-ranlib llvm-strip; do
+            sudo ln -sf /usr/bin/$b-22 /usr/local/bin/$b
+            sudo ln -sf /usr/bin/$b-22 /usr/local/bin/$b-21
+          done
       - name: Clone ps4-kit
         run: |
           git clone "https://github.com/iHaiDeeZ/ps4-kit.git" "$HOME/ps4-kit"
@@ -24,33 +29,74 @@ jobs:
           git checkout "$(grep -oE "[0-9a-f]{40}" "$GITHUB_WORKSPACE/patches/ps4-kit/BASE" | head -1)"
           git apply "$GITHUB_WORKSPACE/patches/ps4-kit/ps4-kit-wisp.patch"
           ln -s "$GITHUB_WORKSPACE" "$HOME/wisp"
-      - name: Restore wisp-build cache
+      - name: Restore build caches
         id: cache-wb
         uses: actions/cache@v4
         with:
           path: |
-            ~/wisp-build
             ~/ps4kit-build
-          key: wisp-build-v1-${{ hashFiles('scripts/*.sh', 'patches/**') }}
-      - name: Build dependencies and WebKit
+            ~/pschrome-build
+            ~/wisp-build
+          key: wisp-full-v1-${{ hashFiles('scripts/*.sh', 'patches/**') }}
+      - name: Build ps4-kit sysroot and Mesa
         if: steps.cache-wb.outputs.cache-hit != 'true'
         run: |
-          bash "$HOME/ps4-kit/scripts/seed-build-tree.sh"
+          bash "$HOME/ps4-kit/toolchain/prepare-sysroot.sh"
+          bash "$HOME/ps4-kit/toolchain/build-libcxx.sh"
+          bash "$HOME/ps4-kit/toolchain/build-runtime.sh"
+          cp -rn /opt/pacbrew/ps4/usr/* "$HOME/ps4kit-build/sysroot/" || true
+          bash "$HOME/ps4-kit/gpu/build-mesa.sh"
+      - name: Fetch and build Wisp dependencies and WPE WebKit
+        if: steps.cache-wb.outputs.cache-hit != 'true'
+        run: |
           bash ~/wisp/scripts/setup-tree.sh
+          S="$HOME/wisp-build/src"
+          mkdir -p "$S" "$HOME/pschrome-build/src" "$HOME/pschrome-build/build"
+          cd "$S"
+          curl -fLO "https://github.com/google/brotli/archive/refs/tags/v1.1.0.tar.gz" && mv v1.1.0.tar.gz brotli-1.1.0.tar.gz
+          curl -fLO "https://github.com/libexpat/libexpat/releases/download/R_2_7_1/expat-2.7.1.tar.xz"
+          curl -fLO "https://github.com/libffi/libffi/releases/download/v3.4.8/libffi-3.4.8.tar.gz"
+          curl -fLO "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.45/pcre2-10.45.tar.bz2"
+          curl -fLO "https://download.gnome.org/sources/glib/2.86/glib-2.86.5.tar.xz"
+          curl -fLO "https://github.com/rockdaboot/libpsl/releases/download/0.21.5/libpsl-0.21.5.tar.gz"
+          curl -fLO "https://github.com/nghttp2/nghttp2/releases/download/v1.65.0/nghttp2-1.65.0.tar.xz"
+          curl -fLO "https://www.sqlite.org/2025/sqlite-autoconf-3500100.tar.gz"
+          curl -fLO "https://download.gnome.org/sources/libsoup/3.6/libsoup-3.6.6.tar.xz"
+          curl -fLO "https://download.gnome.org/sources/glib-networking/2.80/glib-networking-2.80.1.tar.xz"
+          curl -fLO "https://download.gnome.org/sources/libxml2/2.14/libxml2-2.14.4.tar.xz"
+          curl -fLO "https://ftp.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz"
+          curl -fLO "https://www.gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.61.tar.bz2"
+          curl -fLO "https://www.gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.4.tar.bz2"
+          curl -fLO "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz"
+          curl -fLO "https://github.com/harfbuzz/harfbuzz/releases/download/11.2.1/harfbuzz-11.2.1.tar.xz"
+          curl -fLO "https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.16.0/fontconfig-2.16.0.tar.xz"
+          curl -fLO "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.0/libjpeg-turbo-3.1.0.tar.gz"
+          curl -fLO "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.5.0.tar.gz"
+          curl -fLO "https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.10.0.tar.gz"
+          curl -fLO "https://github.com/anholt/libepoxy/releases/download/1.5.10/libepoxy-1.5.10.tar.gz"
+          curl -fLO "https://github.com/unicode-org/icu/releases/download/release-77-1/icu4c-77_1-src.tgz"
+          tar xf icu4c-77_1-src.tgz -C "$HOME/pschrome-build/src"
+          mkdir -p "$HOME/pschrome-build/build/icu-host-build" && cd "$HOME/pschrome-build/build/icu-host-build"
+          "$HOME/pschrome-build/src/icu/source/configure" --prefix="$HOME/pschrome-build/build/icu-host"
+          make -j"$(nproc)" && make install
           bash ~/wisp/scripts/build-deps.sh
+          git -C "$HOME/ps4kit-build/src/mesa" worktree add -b wisp-egl "$HOME/wisp-build/src/mesa" ps4-kit
+          git -C "$HOME/wisp-build/src/mesa" apply "$GITHUB_WORKSPACE/patches/mesa/"*.patch
           bash ~/wisp/scripts/build-mesa.sh
-          bash ~/wisp/scripts/build-webkit.sh
-          bash ~/wisp/scripts/pack-webkit.sh
-      - name: Build wisp_eboot and package TomsBasics PKG
+          cd "$S" && curl -fLO "https://wpewebkit.org/releases/wpewebkit-2.54.2.tar.xz"
+          mkdir -p "$S/WebKit" && tar xf wpewebkit-2.54.2.tar.xz --strip-components=1 -C "$S/WebKit"
+          cd "$S/WebKit" && git init && git config user.email "ci@local" && git config user.name "CI" && git add -A && git commit -qm "base" && git branch -M wisp && git am "$GITHUB_WORKSPACE/patches/webkit/"*.patch
+          bash ~/wisp/scripts/build-webkit.sh && bash ~/wisp/scripts/pack-webkit.sh
+      - name: Build offline TomsBasics PKG
         run: |
           source "$HOME/wisp/scripts/env.sh"
           mkdir -p "$WB/build/app"
           env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS cmake -S "$WISP/app" -B "$WB/build/app" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$WISP/scripts/wisp-toolchain.cmake" -DWISP_NO_POISON=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DWISP_VERSION=01.00
           ninja -C "$WB/build/app" wisp_eboot
+          bash "$HOME/ps4-kit/scripts/build-pkgtool.sh"
           curl -fL "https://github.com/iHaiDeeZ/OrbisWeb/releases/download/v1.02/OrbisWeb-v01.02.pkg" -o /tmp/orbisweb.pkg
-          STAGE="$WB/build/app/stage"
-          rm -rf "$STAGE" && mkdir -p "$STAGE"
-          python3 "$HOME/ps4-kit/scripts/unpack-pkg.py" /tmp/orbisweb.pkg "$STAGE" || unpkg /tmp/orbisweb.pkg "$STAGE" || true
+          STAGE="$WB/build/app/stage" && rm -rf "$STAGE" && mkdir -p "$STAGE"
+          dotnet "$HOME/ps4kit-build/tools/pkgtool-fixed/PkgTool.Core.dll" pkg_extract /tmp/orbisweb.pkg "$STAGE"
           cp "$WB/build/app/wisp_eboot/eboot.bin" "$STAGE/eboot.bin"
           cp -r "$WISP/app/game" "$STAGE/game"
           NO_RIGHT_SPRX=1 bash "$HOME/ps4-kit/scripts/make-pkg.sh" "$STAGE" TOMS00001 "Toms Basics" "01.00" TOMSBASICS00000 "$WB/build/app/pkg"
