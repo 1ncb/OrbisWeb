@@ -16,7 +16,7 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update
           sudo apt-get install -y clang-22 lld-22 llvm-22 cmake ninja-build meson pkg-config python3-pip bison flex gperf ruby unifdef libglib2.0-dev-bin
-          sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-22 100 --slave /usr/bin/clang++ clang++ /usr/bin/clang++-22 --slave /usr/bin/lld lld /usr/bin/lld-22 --slave /usr/bin/ld.lld ld.lld /usr/bin/ld.lld-22 --slave /usr/bin/llvm-ar llvm-ar /usr/bin/llvm-ar-22 --slave /usr/bin/llvm-objcopy llvm-objcopy /usr/bin/llvm-objcopy-22
+          for b in clang clang++ lld ld.lld llvm-ar llvm-objcopy llvm-nm llvm-ranlib llvm-strip; do sudo ln -sf /usr/bin/$b-22 /usr/local/bin/$b; done
       - name: Clone ps4-kit
         run: |
           git clone "https://://github.com/ps4-kit.git" "$HOME/ps4-kit"
