@@ -193,7 +193,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v12-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v13-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build ps4-kit sysroot and Mesa
         if: steps.cache-wb.outputs.cache-hit != 'true'
@@ -238,17 +238,13 @@ jobs:
           on_err() {
             local rc=$?
             echo "::error::Failed (rc=$rc) at line $LINENO: $BASH_COMMAND"
-            if [ -f "$HOME/pschrome-build/build/icu-host-build/config.log" ]; then
-              echo "=== icu-host-build/config.log (tail) ==="
-              tail -n 60 "$HOME/pschrome-build/build/icu-host-build/config.log" || true
-            fi
             if [ -f "$HOME/wisp-build/logs/deps-libffi.log" ]; then
               echo "=== deps-libffi.log ==="
               cat "$HOME/wisp-build/logs/deps-libffi.log" || true
             fi
             if [ -f "$HOME/wisp-build/build/deps/libffi/config.log" ]; then
-              echo "=== libffi config.log ==="
-              cat "$HOME/wisp-build/build/deps/libffi/config.log" || true
+              echo "=== libffi config.log (conftest & errors) ==="
+              grep -n -C 12 -E "C compiler cannot create executables|conftest\.c|error:|ld\.lld|clang" "$HOME/wisp-build/build/deps/libffi/config.log" | tail -n 120 || true
             fi
           }
           trap 'on_err' ERR
@@ -383,11 +379,9 @@ jobs:
           make -j"$(nproc)"
           make install
 
-          if [ -f /opt/pacbrew/ps4/openorbis/ps4vars.sh ]; then
-            set +u
-            source /opt/pacbrew/ps4/openorbis/ps4vars.sh || true
-            set -u
-          fi
+          echo "=== Checking ps4-cc ==="
+          command -v ps4-cc || true
+          [ -n "$(command -v ps4-cc || true)" ] && head -n 40 "$(command -v ps4-cc)" || true
 
           bash ~/wisp/scripts/build-deps.sh
 
@@ -423,7 +417,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v12-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v13-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build offline TomsBasics PKG
         run: |
