@@ -27,7 +27,7 @@ jobs:
           path: ~/wisp-build
           key: wisp-build-v1-${{ hashFiles('scripts/*.sh', 'patches/**') }}
       - name: Build dependencies and WebKit
-        if: steps.cache-wb.outputs.cache-hit != "true"
+        if: steps.cache-wb.outputs.cache-hit != 'true'
         run: |
           bash ~/wisp/scripts/setup-tree.sh
           bash ~/wisp/scripts/build-deps.sh
