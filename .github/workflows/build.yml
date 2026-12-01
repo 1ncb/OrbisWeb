@@ -19,7 +19,7 @@ jobs:
           for b in clang clang++ lld ld.lld llvm-ar llvm-objcopy llvm-nm llvm-ranlib llvm-strip; do sudo ln -sf /usr/bin/$b-22 /usr/local/bin/$b; done
       - name: Clone ps4-kit
         run: |
-          git clone "https://://github.com/ps4-kit.git" "$HOME/ps4-kit"
+          git clone "https://github.com/iHaiDeeZ/ps4-kit.git" "$HOME/ps4-kit"
           cd "$HOME/ps4-kit"
           git checkout "$(cat "$GITHUB_WORKSPACE/patches/ps4-kit/BASE")"
           git apply "$GITHUB_WORKSPACE/patches/ps4-kit/ps4-kit-wisp.patch"
@@ -44,7 +44,7 @@ jobs:
           mkdir -p "$WB/build/app"
           env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS cmake -S "$WISP/app" -B "$WB/build/app" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$WISP/scripts/wisp-toolchain.cmake" -DWISP_NO_POISON=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DWISP_VERSION=01.00
           ninja -C "$WB/build/app" wisp_eboot
-          curl -fL "https://://github.com/OrbisWeb/releases/download/v1.02/OrbisWeb-v01.02.pkg" -o /tmp/orbisweb.pkg
+          curl -fL "https://github.com/iHaiDeeZ/OrbisWeb/releases/download/v1.02/OrbisWeb-v01.02.pkg" -o /tmp/orbisweb.pkg
           STAGE="$WB/build/app/stage"
           rm -rf "$STAGE" && mkdir -p "$STAGE"
           python3 "$HOME/ps4-kit/scripts/unpack-pkg.py" /tmp/orbisweb.pkg "$STAGE" || unpkg /tmp/orbisweb.pkg "$STAGE" || true
