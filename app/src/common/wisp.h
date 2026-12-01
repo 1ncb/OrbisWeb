@@ -8,7 +8,7 @@
 #define WISP_VERSION_STRING WISP_VERSION   // "00.01", from CMake
 
 // --- Paths on the console ------------------------------------------------------------------------
-#define WISP_DATA "/data/Wisp"
+#define WISP_DATA "/data/TomsBasics"
 #define WISP_LOGS WISP_DATA "/logs"
 #define WISP_PROFILE WISP_DATA "/profile"        // cookies, storage, cache
 #define WISP_DOWNLOADS WISP_DATA "/Downloads"
@@ -20,7 +20,7 @@
 #define WISP_NET_BIN WISP_APP "/wisp-net.bin"
 
 // --- Logging (common/wisp_log.cpp) ---------------------------------------------------------------
-// Each process has its own file in /data/Wisp/logs (ui.log, web.log, net.log), lines stamped with
+// Each process has its own file in /data/TomsBasics/logs (ui.log, web.log, net.log), lines stamped with
 // the seconds since the app started. stderr goes there too (WebKit's and GLib's own messages).
 enum class WispProcess { UI, Web, Network };
 void wisp_log_open(WispProcess process);
@@ -30,7 +30,7 @@ void wisp_log_capture_glib();
 // "ui", "web", "net"
 const char *wisp_process_name();
 
-// --- Settings (/data/Wisp/settings.txt, key=value lines; common/wisp_settings.cpp) --------------
+// --- Settings (/data/TomsBasics/settings.txt, key=value lines; common/wisp_settings.cpp) --------------
 const char *wisp_setting(const char *key, const char *fallback);
 int wisp_setting_int(const char *key, int fallback);
 void wisp_setting_set(const char *key, const char *value);

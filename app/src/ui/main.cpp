@@ -2,6 +2,8 @@
 // local processes the UI starts (ui/process_manager.cpp, child/child_main.cpp).
 #include "../common/wisp.h"
 #include "browser.h"
+#include "game_server.h"
+#include "game_server.h"
 
 #include <clocale>
 #include <cstdlib>
@@ -11,7 +13,7 @@
 #include <sys/stat.h>
 
 // the kit's crash log and boot trace of this process (each process has its own folder)
-PS4_DIAG_DATA_DIR("/data/Wisp/kit-ui");
+PS4_DIAG_DATA_DIR("/data/TomsBasics/kit-ui");
 
 // The app's flexible memory: the pool the app's processes share, where every program image, frame
 // buffer and the kernel's own objects live (running it dry freezes the app). The kernel's default is
@@ -45,7 +47,7 @@ extern "C" {
 int sceSysmoduleLoadModuleInternal(uint32_t id);
 
 // The heap: direct memory first; the UI's own needs are small (GLib, WebKit's UI side, the toolbar)
-// (The shell modules' trace lines go to the kit's boot trace, /data/Wisp/kit-ui/boot-trace.log.)
+// (The shell modules' trace lines go to the kit's boot trace, /data/TomsBasics/kit-ui/boot-trace.log.)
 void ps4_kit_configure_heap(ps4_kit_heap_options *options)
 {
     options->log_tag = "ui";
@@ -156,6 +158,8 @@ int main(int, char **)
     // JavaScriptCore runs here too (extension messages' values): interpreter only, no executable
     // memory reserved
     jsc_options_set_boolean(JSC_OPTIONS_USE_JIT, FALSE);
+    wisp::game_server::start();
+    wisp::game_server::start();
     wisp::browser_run();
     return 0;
 }

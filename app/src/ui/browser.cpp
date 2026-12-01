@@ -278,7 +278,7 @@ void page_key(guint keycode, guint keyval, bool down, uint32_t without);   // (I
 // button goes down and up; X11 key codes (evdev + 8: WebKit's KeyboardEvent.code) and keysyms
 enum PadKey { K_UP, K_DOWN, K_LEFT, K_RIGHT, K_SPACE, K_ENTER, K_Z, K_X, K_SHIFT, K_CTRL, K_ESC, K_COUNT };
 constexpr guint PAD_KEY_CODES[K_COUNT][2] = {
-    { 111, 0xff52 }, { 116, 0xff54 }, { 113, 0xff51 }, { 114, 0xff53 },   // the arrows
+    { 25, 0x0077 }, { 39, 0x0073 }, { 38, 0x0061 }, { 40, 0x0064 },       // W, S, A, D
     { 65, 0x0020 }, { 36, 0xff0d }, { 52, 0x007a }, { 53, 0x0078 },       // Space, Enter, z, x
     { 50, 0xffe1 }, { 37, 0xffe3 }, { 9, 0xff1b },                         // left Shift, left Ctrl, Escape
 };
@@ -306,20 +306,12 @@ void keys_frame(const shell::PadState &pad)
             want |= 1u << K_LEFT;
         if ((b & shell::PAD_RIGHT) || stick(pad.lx) > 0.5)
             want |= 1u << K_RIGHT;
-        if (b & shell::PAD_CROSS)
-            want |= 1u << K_SPACE;
         if (b & shell::PAD_CIRCLE)
-            want |= 1u << K_ENTER;
-        if (b & shell::PAD_SQUARE)
-            want |= 1u << K_Z;
+            want |= 1u << K_SPACE;
         if (b & shell::PAD_TRIANGLE)
-            want |= 1u << K_X;
-        if (!held && ((b & shell::PAD_L2) || pad.l2 > 128))
-            want |= 1u << K_SHIFT;
-        if (!held && ((b & shell::PAD_R2) || pad.r2 > 128))
-            want |= 1u << K_CTRL;
-        if (b & shell::PAD_OPTIONS)
             want |= 1u << K_ESC;
+        if (b & (shell::PAD_L1 | shell::PAD_R1))
+            want |= 1u << K_SHIFT;
     }
     const uint32_t changed = want ^ S.keys_held;
     for (int k = 0; k < K_COUNT; k++)
@@ -6030,8 +6022,9 @@ void browser_run()
     // (v1.01) the last run's tabs again (Settings > General > Open the last tabs again), else the home page
     const std::string restore = wisp_setting("restore_tabs", "crash");
     const bool want_restore = restore == "always" || (restore == "crash" && (last_run == "running" || last_run == "restart"));
-    if (!want_restore || !restore_session())
-        new_tab(wisp_setting("home", HOME_DEFAULT), nullptr, true);
+    S.fullscreen = true;
+    S.keys_mode = true;
+    new_tab("http://127.0.0", nullptr, true);
 
     S.loop = g_main_loop_new(nullptr, FALSE);
     // frames after the TV's vblank (no waiting for flips on the main loop, which also carries WebKit's

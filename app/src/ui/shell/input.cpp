@@ -187,28 +187,27 @@ const Input &input_poll(float dt) {
         state.pad = true;
         const uint32_t b = data.buttons;
         if (b & (ORBIS_PAD_BUTTON_CROSS | ORBIS_PAD_BUTTON_R2)) held |= BTN_CLICK;
-        if (b & ORBIS_PAD_BUTTON_SQUARE) held |= BTN_MENU;
-        if (b & ORBIS_PAD_BUTTON_CIRCLE) held |= BTN_BACK;
-        if (b & ORBIS_PAD_BUTTON_OPTIONS) held |= BTN_START;
-        if (b & ORBIS_PAD_BUTTON_TRIANGLE) held |= BTN_SWITCH;
-        if (b & ORBIS_PAD_BUTTON_L1) held |= BTN_PREV;
-        if (b & ORBIS_PAD_BUTTON_R1) held |= BTN_NEXT;
+        if (b & (ORBIS_PAD_BUTTON_SQUARE | ORBIS_PAD_BUTTON_L2)) held |= BTN_MOUSE_RIGHT;
+        
+        
+        
+        
+        
         if (b & ORBIS_PAD_BUTTON_UP) held |= BTN_UP;
         if (b & ORBIS_PAD_BUTTON_DOWN) held |= BTN_DOWN;
         if (b & ORBIS_PAD_BUTTON_LEFT) held |= BTN_LEFT;
         if (b & ORBIS_PAD_BUTTON_RIGHT) held |= BTN_RIGHT;
-        if (b & ORBIS_PAD_BUTTON_L3) held |= BTN_L3;
-        if (b & ORBIS_PAD_BUTTON_R3) held |= BTN_R3;
+        
+        
         last_pad_buttons = b;
 
         // left stick: up to ~1500 px/s, gently near the middle for aiming at small things
-        const float sx = axis(data.leftStick.x), sy = axis(data.leftStick.y);
+        const float sx = axis(data.rightStick.x), sy = axis(data.rightStick.y);
         const float speed = 1500.f * dt;
         dx += sx * std::fabs(sx) * speed;
         dy += sy * std::fabs(sy) * speed;
         // right stick: scrolling, up to ~25 lines/s
-        const float ry = axis(data.rightStick.y);
-        state.scroll += ry * std::fabs(ry) * 25.f * dt;
+        
 
         // two fingers (v1.01): a swipe sideways, or a pinch, and no pointer movement meanwhile
         if (data.touch.fingers >= 2) {
