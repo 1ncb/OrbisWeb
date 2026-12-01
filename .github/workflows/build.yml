@@ -135,10 +135,10 @@ jobs:
             fi
             if [ ! -d /opt/pacbrew/ps4/openorbis/include ]; then
               echo "Falling back to OpenOrbis release tarball"
-              REL="$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest)"
+              REL="$(curl -fsSL --connect-timeout 15 --max-time 45 -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest)"
               URL="$(echo "$REL" | jq -r '[.assets[] | select(.name|test("\\.(tar\\.gz|tgz|tar\\.xz|tar\\.zst)$"))] | (map(select(.name|test("linux";"i")))[0] // .[0]).browser_download_url // empty')"
               [ -n "$URL" ] || { echo "::error::No OpenOrbis toolchain asset found"; exit 1; }
-              curl -fL --retry 5 --retry-all-errors "$URL" -o /tmp/oo.archive
+              curl -fL -sS --connect-timeout 15 --max-time 180 --retry 2 --retry-delay 2 --retry-all-errors "$URL" -o /tmp/oo.archive
               rm -rf /tmp/oo && mkdir /tmp/oo && tar -xf /tmp/oo.archive -C /tmp/oo
               ROOT="$(find /tmp/oo -maxdepth 2 -type d -name include -printf '%h\n' | head -1)"
               [ -n "$ROOT" ] || ROOT=/tmp/oo
@@ -193,7 +193,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v11-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v12-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build ps4-kit sysroot and Mesa
         if: steps.cache-wb.outputs.cache-hit != 'true'
@@ -261,47 +261,117 @@ jobs:
           mkdir -p "$S" "$HOME/pschrome-build/src" "$HOME/pschrome-build/build"
           cd "$S"
 
-          dl() {
-            local primary="$1"
+          dl_as() {
+            local out_name="$1"
             shift
-            local out_name
-            out_name="$(basename "${primary%%\?*}")"
-            for u in "$primary" "$@"; do
-              echo "Downloading ($out_name): $u"
-              if curl -fL --retry 3 --retry-delay 3 --retry-all-errors "$u" -o "$out_name"; then
+            local tmp_file="${out_name}.part"
+            for u in "$@"; do
+              rm -f "$tmp_file"
+              echo "Trying ($out_name): $u"
+              if curl -fL -sS --connect-timeout 15 --max-time 90 --retry 1 --retry-delay 2 --retry-all-errors "$u" -o "$tmp_file" && [ -s "$tmp_file" ]; then
+                mv -f "$tmp_file" "$out_name"
+                echo "OK ($out_name) from $u ($(stat -c %s "$out_name") bytes)"
                 return 0
               fi
-              echo "::warning::Failed URL: $u"
+              rm -f "$tmp_file"
+              echo "::warning::Timeout/stall/error on $u -> falling back"
             done
-            echo "::error::All download mirrors failed for $out_name"
+            echo "::error::All mirrors failed for $out_name"
             return 1
           }
 
-          dl "https://github.com/google/brotli/archive/refs/tags/v1.1.0.tar.gz" && mv v1.1.0.tar.gz brotli-1.1.0.tar.gz
-          dl "https://github.com/libexpat/libexpat/releases/download/R_2_7_1/expat-2.7.1.tar.xz"
-          dl "https://github.com/libffi/libffi/releases/download/v3.4.8/libffi-3.4.8.tar.gz"
-          dl "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.45/pcre2-10.45.tar.bz2"
-          dl "https://download.gnome.org/sources/glib/2.86/glib-2.86.5.tar.xz"
-          dl "https://github.com/rockdaboot/libpsl/releases/download/0.21.5/libpsl-0.21.5.tar.gz"
-          dl "https://github.com/nghttp2/nghttp2/releases/download/v1.65.0/nghttp2-1.65.0.tar.xz"
-          dl "https://www.sqlite.org/2025/sqlite-autoconf-3500100.tar.gz"
-          dl "https://download.gnome.org/sources/libsoup/3.6/libsoup-3.6.6.tar.xz"
-          dl "https://download.gnome.org/sources/glib-networking/2.80/glib-networking-2.80.1.tar.xz"
-          dl "https://download.gnome.org/sources/libxml2/2.14/libxml2-2.14.4.tar.xz"
-          dl "https://ftp.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz"
-          dl "https://www.gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.61.tar.bz2"
-          dl "https://www.gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.4.tar.bz2"
-          dl "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz" \
-             "https://sourceforge.net/projects/freetype/files/freetype2/2.13.3/freetype-2.13.3.tar.xz/download"
-          dl "https://github.com/harfbuzz/harfbuzz/releases/download/11.2.1/harfbuzz-11.2.1.tar.xz"
-          dl "https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.16.0/fontconfig-2.16.0.tar.xz" \
-             "https://www.freedesktop.org/software/fontconfig/release/fontconfig-2.16.0.tar.xz"
-          dl "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.0/libjpeg-turbo-3.1.0.tar.gz"
-          dl "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.5.0.tar.gz"
-          dl "https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.10.0.tar.gz"
-          dl "https://github.com/anholt/libepoxy/releases/download/1.5.10/libepoxy-1.5.10.tar.gz" \
-             "https://github.com/anholt/libepoxy/archive/refs/tags/1.5.10.tar.gz"
-          dl "https://github.com/unicode-org/icu/releases/download/release-77-1/icu4c-77_1-src.tgz"
+          dl_as "brotli-1.1.0.tar.gz" \
+            "https://github.com/google/brotli/archive/refs/tags/v1.1.0.tar.gz" \
+            "https://codeload.github.com/google/brotli/tar.gz/refs/tags/v1.1.0"
+
+          dl_as "expat-2.7.1.tar.xz" \
+            "https://github.com/libexpat/libexpat/releases/download/R_2_7_1/expat-2.7.1.tar.xz" \
+            "https://downloads.sourceforge.net/project/expat/expat/2.7.1/expat-2.7.1.tar.xz"
+
+          dl_as "libffi-3.4.8.tar.gz" \
+            "https://github.com/libffi/libffi/releases/download/v3.4.8/libffi-3.4.8.tar.gz" \
+            "https://github.com/libffi/libffi/archive/refs/tags/v3.4.8.tar.gz"
+
+          dl_as "pcre2-10.45.tar.bz2" \
+            "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.45/pcre2-10.45.tar.bz2" \
+            "https://downloads.sourceforge.net/project/pcre/pcre2/10.45/pcre2-10.45.tar.bz2"
+
+          dl_as "glib-2.86.5.tar.xz" \
+            "https://download.gnome.org/sources/glib/2.86/glib-2.86.5.tar.xz" \
+            "https://ftp.acc.umu.se/pub/GNOME/sources/glib/2.86/glib-2.86.5.tar.xz" \
+            "https://gitlab.gnome.org/GNOME/glib/-/archive/2.86.5/glib-2.86.5.tar.gz"
+
+          dl_as "libpsl-0.21.5.tar.gz" \
+            "https://github.com/rockdaboot/libpsl/releases/download/0.21.5/libpsl-0.21.5.tar.gz" \
+            "https://github.com/rockdaboot/libpsl/archive/refs/tags/0.21.5.tar.gz"
+
+          dl_as "nghttp2-1.65.0.tar.xz" \
+            "https://github.com/nghttp2/nghttp2/releases/download/v1.65.0/nghttp2-1.65.0.tar.xz" \
+            "https://github.com/nghttp2/nghttp2/releases/download/v1.65.0/nghttp2-1.65.0.tar.gz"
+
+          dl_as "sqlite-autoconf-3500100.tar.gz" \
+            "https://www.sqlite.org/2025/sqlite-autoconf-3500100.tar.gz" \
+            "https://sqlite.org/2025/sqlite-autoconf-3500100.tar.gz"
+
+          dl_as "libsoup-3.6.6.tar.xz" \
+            "https://download.gnome.org/sources/libsoup/3.6/libsoup-3.6.6.tar.xz" \
+            "https://ftp.acc.umu.se/pub/GNOME/sources/libsoup/3.6/libsoup-3.6.6.tar.xz"
+
+          dl_as "glib-networking-2.80.1.tar.xz" \
+            "https://download.gnome.org/sources/glib-networking/2.80/glib-networking-2.80.1.tar.xz" \
+            "https://ftp.acc.umu.se/pub/GNOME/sources/glib-networking/2.80/glib-networking-2.80.1.tar.xz"
+
+          dl_as "libxml2-2.14.4.tar.xz" \
+            "https://download.gnome.org/sources/libxml2/2.14/libxml2-2.14.4.tar.xz" \
+            "https://gitlab.gnome.org/GNOME/libxml2/-/archive/v2.14.4/libxml2-v2.14.4.tar.gz"
+
+          dl_as "libtasn1-4.21.0.tar.gz" \
+            "https://ftp.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz" \
+            "https://ftpmirror.gnu.org/libtasn1/libtasn1-4.21.0.tar.gz" \
+            "https://mirrors.kernel.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz"
+
+          dl_as "libgpg-error-1.61.tar.bz2" \
+            "https://www.gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.61.tar.bz2" \
+            "https://gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.61.tar.bz2" \
+            "https://mirrors.dotsrc.org/gnupg/libgpg-error/libgpg-error-1.61.tar.bz2"
+
+          dl_as "libgcrypt-1.12.4.tar.bz2" \
+            "https://www.gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.4.tar.bz2" \
+            "https://gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.4.tar.bz2" \
+            "https://mirrors.dotsrc.org/gnupg/libgcrypt/libgcrypt-1.12.4.tar.bz2"
+
+          dl_as "freetype-2.13.3.tar.xz" \
+            "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz" \
+            "https://downloads.sourceforge.net/project/freetype/freetype2/2.13.3/freetype-2.13.3.tar.xz" \
+            "https://gitlab.freedesktop.org/freetype/freetype/-/archive/VER-2-13-3/freetype-VER-2-13-3.tar.gz"
+
+          dl_as "harfbuzz-11.2.1.tar.xz" \
+            "https://github.com/harfbuzz/harfbuzz/releases/download/11.2.1/harfbuzz-11.2.1.tar.xz" \
+            "https://github.com/harfbuzz/harfbuzz/archive/refs/tags/11.2.1.tar.gz"
+
+          dl_as "fontconfig-2.16.0.tar.xz" \
+            "https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.16.0/fontconfig-2.16.0.tar.xz" \
+            "https://www.freedesktop.org/software/fontconfig/release/fontconfig-2.16.0.tar.xz"
+
+          dl_as "libjpeg-turbo-3.1.0.tar.gz" \
+            "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.0/libjpeg-turbo-3.1.0.tar.gz" \
+            "https://downloads.sourceforge.net/project/libjpeg-turbo/3.1.0/libjpeg-turbo-3.1.0.tar.gz"
+
+          dl_as "libwebp-1.5.0.tar.gz" \
+            "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.5.0.tar.gz" \
+            "https://github.com/webmproject/libwebp/archive/refs/tags/v1.5.0.tar.gz"
+
+          dl_as "libxkbcommon-1.10.0.tar.gz" \
+            "https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.10.0.tar.gz" \
+            "https://xkbcommon.org/download/libxkbcommon-1.10.0.tar.xz"
+
+          dl_as "libepoxy-1.5.10.tar.gz" \
+            "https://github.com/anholt/libepoxy/archive/refs/tags/1.5.10.tar.gz" \
+            "https://github.com/anholt/libepoxy/releases/download/1.5.10/libepoxy-1.5.10.tar.gz"
+
+          dl_as "icu4c-77_1-src.tgz" \
+            "https://github.com/unicode-org/icu/releases/download/release-77-1/icu4c-77_1-src.tgz" \
+            "https://github.com/unicode-org/icu/archive/refs/tags/release-77-1.tar.gz"
 
           tar xf icu4c-77_1-src.tgz -C "$HOME/pschrome-build/src"
           rm -rf "$HOME/pschrome-build/build/icu-host-build"
@@ -330,7 +400,9 @@ jobs:
           bash ~/wisp/scripts/build-mesa.sh
 
           cd "$S"
-          dl "https://wpewebkit.org/releases/wpewebkit-2.54.2.tar.xz"
+          dl_as "wpewebkit-2.54.2.tar.xz" \
+            "https://wpewebkit.org/releases/wpewebkit-2.54.2.tar.xz" \
+            "https://github.com/WebKit/WebKit/archive/refs/tags/wpewebkit-2.54.2.tar.gz"
           rm -rf "$S/WebKit"
           mkdir -p "$S/WebKit"
           tar xf wpewebkit-2.54.2.tar.xz --strip-components=1 -C "$S/WebKit"
@@ -351,7 +423,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v11-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v12-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build offline TomsBasics PKG
         run: |
@@ -375,12 +447,12 @@ jobs:
 
           bash "$HOME/ps4-kit/scripts/build-pkgtool.sh"
 
-          ORB_URL="$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+          ORB_URL="$(curl -fsSL --connect-timeout 15 --max-time 45 -H "Authorization: Bearer $GITHUB_TOKEN" \
             "https://api.github.com/repos/iHaiDeeZ/OrbisWeb/releases/tags/v1.02" \
             | jq -r '[.assets[] | select(.name | endswith(".pkg"))][0].browser_download_url // empty' || true)"
-          [ -n "$ORB_URL" ] || ORB_URL="https://github.com/iHaiDeeZ/OrbisWeb/releases/download/v1.02/OrbisWeb-v01.02.pkg"
-          echo "OrbisWeb pkg: $ORB_URL"
-          curl -fL --retry 5 --retry-delay 5 --retry-all-errors "$ORB_URL" -o /tmp/orbisweb.pkg
+          dl_as "/tmp/orbisweb.pkg" \
+            "${ORB_URL:-https://github.com/iHaiDeeZ/OrbisWeb/releases/download/v1.02/OrbisWeb-v01.02.pkg}" \
+            "https://github.com/iHaiDeeZ/OrbisWeb/releases/download/v1.02/OrbisWeb-v01.02.pkg"
 
           EXTRACT="$WB/build/app/extract"
           rm -rf "$EXTRACT"
