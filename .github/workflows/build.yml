@@ -11,6 +11,7 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
+          wget -qO- https://llvm.org | sudo bash -s 21
           sudo apt-get install -y clang-21 lld-21 llvm-21 cmake ninja-build meson pkg-config python3-pip bison flex gperf ruby unifdef libglib2.0-dev-bin
           sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-21 100 --slave /usr/bin/clang++ clang++ /usr/bin/clang++-21 --slave /usr/bin/lld lld /usr/bin/lld-21 --slave /usr/bin/ld.lld ld.lld /usr/bin/ld.lld-21 --slave /usr/bin/llvm-ar llvm-ar /usr/bin/llvm-ar-21 --slave /usr/bin/llvm-objcopy llvm-objcopy /usr/bin/llvm-objcopy-21
       - name: Clone ps4-kit
