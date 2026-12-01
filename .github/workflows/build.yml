@@ -192,7 +192,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v7-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v8-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build ps4-kit sysroot and Mesa
         if: steps.cache-wb.outputs.cache-hit != 'true'
@@ -282,7 +282,8 @@ jobs:
           dl "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.0/libjpeg-turbo-3.1.0.tar.gz"
           dl "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.5.0.tar.gz"
           dl "https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.10.0.tar.gz"
-          dl "https://github.com/anholt/libepoxy/releases/download/1.5.10/libepoxy-1.5.10.tar.gz"
+          dl "https://github.com/anholt/libepoxy/releases/download/1.5.10/libepoxy-1.5.10.tar.gz" \
+             "https://github.com/anholt/libepoxy/archive/refs/tags/1.5.10.tar.gz"
           dl "https://github.com/unicode-org/icu/releases/download/release-77-1/icu4c-77_1-src.tgz"
 
           tar xf icu4c-77_1-src.tgz -C "$HOME/pschrome-build/src"
@@ -324,7 +325,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v7-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v8-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build offline TomsBasics PKG
         run: |
