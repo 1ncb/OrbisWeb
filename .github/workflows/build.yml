@@ -21,7 +21,7 @@ jobs:
         run: |
           git clone "https://github.com/iHaiDeeZ/ps4-kit.git" "$HOME/ps4-kit"
           cd "$HOME/ps4-kit"
-          git checkout "$(cat "$GITHUB_WORKSPACE/patches/ps4-kit/BASE")"
+          git checkout "$(grep -oE "[0-9a-f]{40}" "$GITHUB_WORKSPACE/patches/ps4-kit/BASE" | head -1)"
           git apply "$GITHUB_WORKSPACE/patches/ps4-kit/ps4-kit-wisp.patch"
           ln -s "$GITHUB_WORKSPACE" "$HOME/wisp"
       - name: Restore wisp-build cache
