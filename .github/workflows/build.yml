@@ -14,9 +14,7 @@ jobs:
           sudo apt-get install -y wget gpg ca-certificates cmake ninja-build meson pkg-config python3-pip python3-venv bison flex gperf ruby unifdef libglib2.0-dev-bin glslang-tools
           wget -qO- "http://apt.llvm.org/llvm-snapshot.gpg.key" | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
-          echo "deb [trusted=yes] https://pacbrew.github.io/pacbrew-repo/ ./" | sudo tee /etc/apt/sources.list.d/pacbrew.list
           sudo apt-get update
-          sudo apt-get install -y clang-22 lld-22 llvm-22 ps4-openorbis ps4-zlib ps4-libpng ps4-openssl
           for b in clang clang++ lld ld.lld llvm-ar llvm-objcopy llvm-nm llvm-ranlib llvm-strip; do
             sudo ln -sf /usr/bin/$b-22 /usr/local/bin/$b
             sudo ln -sf /usr/bin/$b-22 /usr/local/bin/$b-21
@@ -43,7 +41,6 @@ jobs:
           bash "$HOME/ps4-kit/toolchain/prepare-sysroot.sh"
           bash "$HOME/ps4-kit/toolchain/build-libcxx.sh"
           bash "$HOME/ps4-kit/toolchain/build-runtime.sh"
-          cp -rn /opt/pacbrew/ps4/usr/* "$HOME/ps4kit-build/sysroot/" || true
           bash "$HOME/ps4-kit/gpu/build-mesa.sh"
       - name: Fetch and build Wisp dependencies and WPE WebKit
         if: steps.cache-wb.outputs.cache-hit != 'true'
