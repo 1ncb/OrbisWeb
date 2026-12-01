@@ -193,7 +193,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v10-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v11-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build ps4-kit sysroot and Mesa
         if: steps.cache-wb.outputs.cache-hit != 'true'
@@ -238,6 +238,10 @@ jobs:
           on_err() {
             local rc=$?
             echo "::error::Failed (rc=$rc) at line $LINENO: $BASH_COMMAND"
+            if [ -f "$HOME/pschrome-build/build/icu-host-build/config.log" ]; then
+              echo "=== icu-host-build/config.log (tail) ==="
+              tail -n 60 "$HOME/pschrome-build/build/icu-host-build/config.log" || true
+            fi
             if [ -f "$HOME/wisp-build/logs/deps-libffi.log" ]; then
               echo "=== deps-libffi.log ==="
               cat "$HOME/wisp-build/logs/deps-libffi.log" || true
@@ -249,11 +253,6 @@ jobs:
           }
           trap 'on_err' ERR
           export PATH="/usr/local/bin:$PATH"
-          if [ -f /opt/pacbrew/ps4/openorbis/ps4vars.sh ]; then
-            set +u
-            source /opt/pacbrew/ps4/openorbis/ps4vars.sh || true
-            set -u
-          fi
           git config --global user.email "ci@local"
           git config --global user.name "CI"
 
@@ -305,11 +304,20 @@ jobs:
           dl "https://github.com/unicode-org/icu/releases/download/release-77-1/icu4c-77_1-src.tgz"
 
           tar xf icu4c-77_1-src.tgz -C "$HOME/pschrome-build/src"
+          rm -rf "$HOME/pschrome-build/build/icu-host-build"
           mkdir -p "$HOME/pschrome-build/build/icu-host-build"
           cd "$HOME/pschrome-build/build/icu-host-build"
-          "$HOME/pschrome-build/src/icu/source/configure" --prefix="$HOME/pschrome-build/build/icu-host"
+          env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS \
+            CC=clang CXX=clang++ \
+            "$HOME/pschrome-build/src/icu/source/configure" --prefix="$HOME/pschrome-build/build/icu-host"
           make -j"$(nproc)"
           make install
+
+          if [ -f /opt/pacbrew/ps4/openorbis/ps4vars.sh ]; then
+            set +u
+            source /opt/pacbrew/ps4/openorbis/ps4vars.sh || true
+            set -u
+          fi
 
           bash ~/wisp/scripts/build-deps.sh
 
@@ -343,7 +351,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v10-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v11-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build offline TomsBasics PKG
         run: |
