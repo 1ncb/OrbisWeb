@@ -25,7 +25,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/wisp-build
-          key: wisp-build-v1-${{ hashFiles("scripts/*.sh", "patches/**") }}
+          key: wisp-build-v1-${{ hashFiles('scripts/*.sh', 'patches/**') }}
       - name: Build dependencies and WebKit
         if: steps.cache-wb.outputs.cache-hit != "true"
         run: |
