@@ -192,7 +192,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v5-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v6-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build ps4-kit sysroot and Mesa
         if: steps.cache-wb.outputs.cache-hit != 'true'
@@ -202,26 +202,36 @@ jobs:
           export PATH="/usr/local/bin:$PATH"
           chmod -R a+rx "$HOME/ps4-kit"
 
-          patch_ld_flags() {
-            local dirs=()
-            [ -d "$HOME/ps4-kit" ] && dirs+=("$HOME/ps4-kit")
-            [ -d "$HOME/ps4kit-build" ] && dirs+=("$HOME/ps4kit-build")
-            [ "${#dirs[@]}" -gt 0 ] || return 0
-            while IFS= read -r -d '' file; do
-              sed -i 's|-fuse-ld=/usr/bin/ld\.lld-[0-9]\+|-fuse-ld=lld|g; s|-fuse-ld=ld\.lld-[0-9]\+|-fuse-ld=lld|g; s|/usr/bin/ld\.lld-[0-9]\+|lld|g' "$file"
-            done < <(find "${dirs[@]}" -maxdepth 5 -type f \( -name '*.sh' -o -name '*.ini' -o -name '*.txt' -o -name '*.cmake' -o -name '*.py' \) -print0)
-          }
+          echo "=== Inspecting build-mesa.sh for linker flags ==="
+          grep -nE "fuse-ld|ld\.lld|c_ld|cpp_ld|LDFLAGS" "$HOME/ps4-kit/gpu/build-mesa.sh" || true
 
-          patch_ld_flags
+          # Replace any -fuse-ld=...ld.lld... with -fuse-ld=lld across ps4-kit scripts/templates
+          python3 - <<'PY'
+          import pathlib, re
+
+          root = pathlib.Path.home() / "ps4-kit"
+          pat = re.compile(r"-fuse-ld=(?:/usr/bin/)?ld\.lld(?:-[0-9]+)?")
+          for p in root.rglob("*"):
+              if p.is_file() and p.stat().st_size < 2_000_000:
+                  try:
+                      txt = p.read_text(encoding="utf-8", errors="ignore")
+                  except Exception:
+                      continue
+                  if "fuse-ld" in txt or "ld.lld" in txt:
+                      new_txt = pat.sub("-fuse-ld=lld", txt)
+                      new_txt = re.sub(r"(['\"])(?:/usr/bin/)?ld\.lld(?:-[0-9]+)?\1", r"\1lld\1", new_txt)
+                      if new_txt != txt:
+                          p.write_text(new_txt, encoding="utf-8")
+                          print(f"Patched: {p}")
+          PY
+
           rm -rf "$HOME/ps4kit-build/src/mesa/build/mesa"
 
           bash "$HOME/ps4-kit/toolchain/prepare-sysroot.sh"
           bash "$HOME/ps4-kit/toolchain/build-libcxx.sh"
           bash "$HOME/ps4-kit/toolchain/build-runtime.sh"
 
-          patch_ld_flags
           rm -rf "$HOME/ps4kit-build/src/mesa/build/mesa"
-
           bash "$HOME/ps4-kit/gpu/build-mesa.sh"
 
       - name: Fetch and build Wisp dependencies and WPE WebKit
@@ -301,7 +311,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v5-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v6-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build offline TomsBasics PKG
         run: |
