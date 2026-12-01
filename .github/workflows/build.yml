@@ -32,7 +32,6 @@ jobs:
             [ -f "$p" ] || { echo "::error::Missing $p"; exit 1; }
             echo "$p $(stat -c %s "$p") bytes"
           done
-          # Catch un-fetched Git LFS pointer files
           for f in Build/TPsBasicsWASM.data Build/TPsBasicsWASM.wasm; do
             if head -c 200 "app/game/$f" | grep -q "git-lfs.github.com"; then
               echo "::error::app/game/$f is a Git LFS pointer, not real data"; exit 1
@@ -74,9 +73,6 @@ jobs:
           path: /opt/pacbrew
           key: pacbrew-sdk-v1-${{ hashFiles('.github/workflows/build.yml') }}
 
-      # PacBrew's old server (pacbrew.mydedibox.fr) is dead; the repo moved to
-      # https://pacman.mydedibox.fr/pacbrew/packages/. If that is down too, we build
-      # the packages from the PKGBUILDs (which live in git submodules of pacbrew-packages).
       - name: Install PS4 SDK and libs (pacman, with source-build fallback)
         if: steps.cache-pb.outputs.cache-hit != 'true'
         run: |
@@ -131,7 +127,6 @@ jobs:
               done
             }
 
-            # SDK
             f="$(find_pkgbuild ps4-openorbis)"
             if [ -n "$f" ]; then
               echo "Building ps4-openorbis from $f"
@@ -152,7 +147,6 @@ jobs:
             sudo chmod -R a+rwX /opt/pacbrew
             [ -f /opt/pacbrew/ps4/openorbis/ps4vars.sh ] && chmod a+x /opt/pacbrew/ps4/openorbis/ps4vars.sh || true
 
-            # Libs
             for p in ps4-zlib ps4-libpng ps4-openssl; do
               f="$(find_pkgbuild "$p")"
               [ -n "$f" ] || { echo "::error::No PKGBUILD found for $p"; exit 1; }
@@ -187,6 +181,7 @@ jobs:
           cd "$HOME/ps4-kit"
           git checkout "$(grep -oE "[0-9a-f]{40}" "$GITHUB_WORKSPACE/patches/ps4-kit/BASE" | head -1)"
           git apply "$GITHUB_WORKSPACE/patches/ps4-kit/ps4-kit-wisp.patch"
+          chmod -R a+rx "$HOME/ps4-kit"
           ln -sfn "$GITHUB_WORKSPACE" "$HOME/wisp"
 
       - name: Restore build caches
@@ -203,6 +198,7 @@ jobs:
         if: steps.cache-wb.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          chmod -R a+rx "$HOME/ps4-kit"
           bash "$HOME/ps4-kit/toolchain/prepare-sysroot.sh"
           bash "$HOME/ps4-kit/toolchain/build-libcxx.sh"
           bash "$HOME/ps4-kit/toolchain/build-runtime.sh"
@@ -245,7 +241,6 @@ jobs:
           dl "https://github.com/anholt/libepoxy/releases/download/1.5.10/libepoxy-1.5.10.tar.gz"
           dl "https://github.com/unicode-org/icu/releases/download/release-77-1/icu4c-77_1-src.tgz"
 
-          # Host ICU
           tar xf icu4c-77_1-src.tgz -C "$HOME/pschrome-build/src"
           mkdir -p "$HOME/pschrome-build/build/icu-host-build"
           cd "$HOME/pschrome-build/build/icu-host-build"
@@ -255,7 +250,6 @@ jobs:
 
           bash ~/wisp/scripts/build-deps.sh
 
-          # Mesa worktree (clean up any stale one first)
           git -C "$HOME/ps4kit-build/src/mesa" worktree prune
           rm -rf "$HOME/wisp-build/src/mesa"
           git -C "$HOME/ps4kit-build/src/mesa" worktree prune
@@ -264,7 +258,6 @@ jobs:
           git -C "$HOME/wisp-build/src/mesa" apply "$GITHUB_WORKSPACE"/patches/mesa/*.patch
           bash ~/wisp/scripts/build-mesa.sh
 
-          # WPE WebKit
           cd "$S"
           dl "https://wpewebkit.org/releases/wpewebkit-2.54.2.tar.xz"
           rm -rf "$S/WebKit"
@@ -310,7 +303,6 @@ jobs:
 
           bash "$HOME/ps4-kit/scripts/build-pkgtool.sh"
 
-          # Find the OrbisWeb v1.02 PKG via API (falls back to the direct URL)
           ORB_URL="$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
             "https://api.github.com/repos/iHaiDeeZ/OrbisWeb/releases/tags/v1.02" \
             | jq -r '[.assets[] | select(.name | endswith(".pkg"))][0].browser_download_url // empty' || true)"
@@ -323,7 +315,6 @@ jobs:
           mkdir -p "$EXTRACT"
           dotnet "$HOME/ps4kit-build/tools/pkgtool-fixed/PkgTool.Core.dll" pkg_extract /tmp/orbisweb.pkg "$EXTRACT"
 
-          # Locate the real app root (wherever wisp-web.bin ended up)
           WEBBIN="$(find "$EXTRACT" -name wisp-web.bin | head -n 1)"
           [ -n "$WEBBIN" ] || { echo "::error::wisp-web.bin not found in extracted PKG"; find "$EXTRACT" | head -100; exit 1; }
           STAGE="$(dirname "$WEBBIN")"
