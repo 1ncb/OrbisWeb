@@ -11,13 +11,52 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y wget gpg ca-certificates cmake ninja-build meson pkg-config python3-pip python3-venv bison flex gperf ruby libglib2.0-dev-bin glslang-tools
+          sudo apt-get install -y wget gpg ca-certificates cmake ninja-build meson pkg-config python3-pip python3-venv bison flex gperf ruby libglib2.0-dev-bin glslang-tools dotnet-runtime-8.0
           wget -qO- "http://apt.llvm.org/llvm-snapshot.gpg.key" | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update
           sudo apt-get install -y clang-22 lld-22 llvm-22 zstd
-          sudo mkdir -p /opt/pacbrew/ps4/openorbis /opt/pacbrew/ps4/usr
-          python3 -c "import urllib.request, json, subprocess; rel=json.loads(urllib.request.urlopen('https://api.github.com/repos/PacBrew/pacbrew-repo/releases/latest').read()); [subprocess.run(['bash','-c',f'curl -fL {a["browser_download_url"]} | sudo tar --zstd -xf - -C / --exclude=.BUILDINFO --exclude=.MTREE --exclude=.PKGINFO'], check=True) for a in assets if any(a['name'].startswith(p) for p in ('ps4-openorbis-','ps4-zlib-','ps4-libpng-','ps4-openssl-'))]" 
+          sudo mkdir -p /opt/pacbrew/ps4/openorbis /opt/pacbrew/ps4/usr /tmp/pacbrew-db
+          curl -fL "https://pacbrew.github.io/pacbrew-repo/pacbrew.db.tar.gz" -o /tmp/pacbrew-db/pacbrew.db.tar.gz
+          tar -xf /tmp/pacbrew-db/pacbrew.db.tar.gz -C /tmp/pacbrew-db
+          python3 - <<'PY'
+          import glob, json, os, subprocess, urllib.request
+
+          targets = ("ps4-openorbis", "ps4-zlib", "ps4-libpng", "ps4-openssl")
+          found = set()
+          for desc_path in glob.glob("/tmp/pacbrew-db/*/desc"):
+              with open(desc_path, "r", encoding="utf-8", errors="ignore") as f:
+                  lines = [line.strip() for line in f]
+              pkg_name = ""
+              pkg_file = ""
+              for i, line in enumerate(lines):
+                  if line == "%NAME%" and i + 1 < len(lines):
+                      pkg_name = lines[i + 1]
+                  elif line == "%FILENAME%" and i + 1 < len(lines):
+                      pkg_file = lines[i + 1]
+              for t in targets:
+                  if pkg_name == t or pkg_name.startswith(t + "-"):
+                      if pkg_file:
+                          url = f"https://pacbrew.github.io/pacbrew-repo/{pkg_file}"
+                          cmd = f"curl -fL '{url}' | sudo tar --zstd -xf - -C / --exclude=.BUILDINFO --exclude=.MTREE --exclude=.PKGINFO"
+                          subprocess.run(["bash", "-c", cmd], check=True)
+                          found.add(t)
+
+          if "ps4-openorbis" not in found:
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest",
+                  headers={"User-Agent": "tomsbasics-ci"}
+              )
+              rel = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+              for asset in rel.get("assets", []):
+                  name = asset.get("name", "")
+                  dl = asset.get("browser_download_url", "")
+                  if dl and ("openorbis" in name.lower() or "ps4" in name.lower()):
+                      if name.endswith(".tar.zst") or name.endswith(".tar.xz") or name.endswith(".tar.gz"):
+                          cmd = f"curl -fL '{dl}' -o /tmp/openorbis-sdk.archive && sudo tar -xf /tmp/openorbis-sdk.archive -C /opt/pacbrew/ps4/openorbis --strip-components=1"
+                          subprocess.run(["bash", "-c", cmd], check=True)
+                          break
+          PY
           for b in clang clang++ lld ld.lld llvm-ar llvm-objcopy llvm-nm llvm-ranlib llvm-strip; do
             sudo ln -sf /usr/bin/$b-22 /usr/local/bin/$b
             sudo ln -sf /usr/bin/$b-22 /usr/local/bin/$b-21
@@ -37,7 +76,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v1-${{ hashFiles('scripts/*.sh', 'patches/**') }}
+          key: wisp-full-v2-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
       - name: Build ps4-kit sysroot and Mesa
         if: steps.cache-wb.outputs.cache-hit != 'true'
         run: |
@@ -79,6 +118,7 @@ jobs:
           "$HOME/pschrome-build/src/icu/source/configure" --prefix="$HOME/pschrome-build/build/icu-host"
           make -j"$(nproc)" && make install
           bash ~/wisp/scripts/build-deps.sh
+          rm -rf "$HOME/wisp-build/src/mesa"
           git -C "$HOME/ps4kit-build/src/mesa" worktree add -b wisp-egl "$HOME/wisp-build/src/mesa" ps4-kit
           git -C "$HOME/wisp-build/src/mesa" apply "$GITHUB_WORKSPACE/patches/mesa/"*.patch
           bash ~/wisp/scripts/build-mesa.sh
@@ -100,7 +140,8 @@ jobs:
           cp -r "$WISP/app/game" "$STAGE/game"
           NO_RIGHT_SPRX=1 bash "$HOME/ps4-kit/scripts/make-pkg.sh" "$STAGE" TOMS00001 "Toms Basics" "01.00" TOMSBASICS00000 "$WB/build/app/pkg"
           mkdir -p "$GITHUB_WORKSPACE/out"
-          cp "$WB/build/app/pkg/"*.pkg "$GITHUB_WORKSPACE/out/TomsBasics-v01.00.pkg"
+          PKG_FILE="$(ls -1 "$WB/build/app/pkg/"*.pkg | head -n 1)"
+          cp "$PKG_FILE" "$GITHUB_WORKSPACE/out/TomsBasics-v01.00.pkg"
       - uses: actions/upload-artifact@v4
         with:
           name: TomsBasics-PS4-PKG
