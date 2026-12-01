@@ -192,7 +192,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v6-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v7-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build ps4-kit sysroot and Mesa
         if: steps.cache-wb.outputs.cache-hit != 'true'
@@ -202,10 +202,6 @@ jobs:
           export PATH="/usr/local/bin:$PATH"
           chmod -R a+rx "$HOME/ps4-kit"
 
-          echo "=== Inspecting build-mesa.sh for linker flags ==="
-          grep -nE "fuse-ld|ld\.lld|c_ld|cpp_ld|LDFLAGS" "$HOME/ps4-kit/gpu/build-mesa.sh" || true
-
-          # Replace any -fuse-ld=...ld.lld... with -fuse-ld=lld across ps4-kit scripts/templates
           python3 - <<'PY'
           import pathlib, re
 
@@ -238,6 +234,7 @@ jobs:
         if: steps.cache-wb.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          trap 'echo "::error::Failed at line $LINENO: $BASH_COMMAND"' ERR
           export PATH="/usr/local/bin:$PATH"
           git config --global user.email "ci@local"
           git config --global user.name "CI"
@@ -247,7 +244,21 @@ jobs:
           mkdir -p "$S" "$HOME/pschrome-build/src" "$HOME/pschrome-build/build"
           cd "$S"
 
-          dl() { curl -fL --retry 5 --retry-delay 5 --retry-all-errors -O "$1"; }
+          dl() {
+            local primary="$1"
+            shift
+            local out_name
+            out_name="$(basename "${primary%%\?*}")"
+            for u in "$primary" "$@"; do
+              echo "Downloading ($out_name): $u"
+              if curl -fL --retry 3 --retry-delay 3 --retry-all-errors "$u" -o "$out_name"; then
+                return 0
+              fi
+              echo "::warning::Failed URL: $u"
+            done
+            echo "::error::All download mirrors failed for $out_name"
+            return 1
+          }
 
           dl "https://github.com/google/brotli/archive/refs/tags/v1.1.0.tar.gz" && mv v1.1.0.tar.gz brotli-1.1.0.tar.gz
           dl "https://github.com/libexpat/libexpat/releases/download/R_2_7_1/expat-2.7.1.tar.xz"
@@ -263,9 +274,11 @@ jobs:
           dl "https://ftp.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz"
           dl "https://www.gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.61.tar.bz2"
           dl "https://www.gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.4.tar.bz2"
-          dl "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz"
+          dl "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz" \
+             "https://sourceforge.net/projects/freetype/files/freetype2/2.13.3/freetype-2.13.3.tar.xz/download"
           dl "https://github.com/harfbuzz/harfbuzz/releases/download/11.2.1/harfbuzz-11.2.1.tar.xz"
-          dl "https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.16.0/fontconfig-2.16.0.tar.xz"
+          dl "https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.16.0/fontconfig-2.16.0.tar.xz" \
+             "https://www.freedesktop.org/software/fontconfig/release/fontconfig-2.16.0.tar.xz"
           dl "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.0/libjpeg-turbo-3.1.0.tar.gz"
           dl "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.5.0.tar.gz"
           dl "https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.10.0.tar.gz"
@@ -286,7 +299,7 @@ jobs:
           git -C "$HOME/ps4kit-build/src/mesa" worktree prune
           git -C "$HOME/ps4kit-build/src/mesa" branch -D wisp-egl 2>/dev/null || true
           git -C "$HOME/ps4kit-build/src/mesa" worktree add -b wisp-egl "$HOME/wisp-build/src/mesa" ps4-kit
-          git -C "$HOME/wisp-build/src/mesa" apply "$GITHUB_WORKSPACE"/patches/mesa/*.patch
+          git -C "$HOME/ps4kit-build/src/mesa" apply "$GITHUB_WORKSPACE"/patches/mesa/*.patch
           bash ~/wisp/scripts/build-mesa.sh
 
           cd "$S"
@@ -311,7 +324,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v6-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v7-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build offline TomsBasics PKG
         run: |
