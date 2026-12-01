@@ -65,118 +65,29 @@ jobs:
       - name: Install PS4 SDK and libs into /opt/pacbrew
         run: |
           set -euo pipefail
-          sudo mkdir -p /opt/pacbrew/ps4/openorbis /opt/pacbrew/ps4/usr
+          # Official PacBrew route: install pacbrew-pacman (.deb), then pull packages with it.
+          DEB_URL="$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/PacBrew/pacbrew-pacman/releases?per_page=20" \
+            | jq -r '[.[].assets[] | select(.name | test("^pacbrew-pacman.*\\.deb$"))][0].browser_download_url // empty' || true)"
+          [ -n "$DEB_URL" ] || DEB_URL="https://github.com/PacBrew/pacbrew-pacman/releases/download/pacbrew-release-1.0/pacbrew-pacman-1.0.deb"
+          echo "pacbrew-pacman: $DEB_URL"
+          curl -fL --retry 5 --retry-delay 5 --retry-all-errors "$DEB_URL" -o /tmp/pacbrew-pacman.deb
+          sudo apt-get install -y /tmp/pacbrew-pacman.deb
+
+          sudo pacbrew-pacman -Syu --noconfirm
+          sudo pacbrew-pacman -S --noconfirm ps4-openorbis ps4-openorbis-portlibs
+          # Make sure the libs we need are present even if the portlibs meta-package changes
+          sudo pacbrew-pacman -S --noconfirm --needed ps4-zlib ps4-libpng ps4-openssl || true
+
           sudo chmod -R a+rwX /opt/pacbrew
-          python3 - <<'PY'
-          import json, os, re, subprocess, sys, tarfile, tempfile, shutil, urllib.request
+          # Compat: some scripts expect /opt/pacbrew/ps4/usr
+          if [ ! -e /opt/pacbrew/ps4/usr ] && [ -d /opt/pacbrew/ps4/openorbis/usr ]; then
+            sudo ln -s /opt/pacbrew/ps4/openorbis/usr /opt/pacbrew/ps4/usr
+          fi
+          [ -f /opt/pacbrew/ps4/openorbis/ps4vars.sh ] && chmod a+x /opt/pacbrew/ps4/openorbis/ps4vars.sh || true
 
-          TOKEN = os.environ.get("GITHUB_TOKEN", "")
-
-          def http(url, binary=False):
-              h = {"User-Agent": "tomsbasics-ci"}
-              if TOKEN and "api.github.com" in url:
-                  h["Authorization"] = f"Bearer {TOKEN}"
-                  h["Accept"] = "application/vnd.github+json"
-              last = None
-              for _ in range(4):
-                  try:
-                      with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=120) as r:
-                          data = r.read()
-                      return data if binary else data.decode("utf-8")
-                  except Exception as e:
-                      last = e
-              raise RuntimeError(f"GET {url} failed: {last}")
-
-          def natkey(s):
-              return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s)]
-
-          # ---- discover PacBrew package files via the git tree (no db.tar.gz guessing) ----
-          tree, branch = None, None
-          for br in ("gh-pages", "main", "master"):
-              try:
-                  t = json.loads(http(f"https://api.github.com/repos/PacBrew/pacbrew-repo/git/trees/{br}?recursive=1"))
-                  if any(e["path"].endswith(".pkg.tar.zst") for e in t.get("tree", [])):
-                      tree, branch = t, br
-                      break
-              except Exception as e:
-                  print(f"tree {br}: {e}")
-          if tree is None:
-              sys.exit("Could not find any .pkg.tar.zst files in PacBrew/pacbrew-repo")
-          paths = [e["path"] for e in tree["tree"] if e["path"].endswith(".pkg.tar.zst")]
-          print(f"PacBrew branch={branch}, {len(paths)} packages")
-
-          def find(name):
-              rx = re.compile(r"(^|/)" + re.escape(name) + r"-\d[^/]*\.pkg\.tar\.zst$")
-              c = sorted((p for p in paths if rx.search(p)), key=natkey)
-              return c[-1] if c else None
-
-          def install_pkg(path):
-              urls = [
-                  f"https://pacbrew.github.io/pacbrew-repo/{path}",
-                  f"https://raw.githubusercontent.com/PacBrew/pacbrew-repo/{branch}/{path}",
-              ]
-              data = None
-              for u in urls:
-                  try:
-                      data = http(u, binary=True)
-                      print("downloaded", u)
-                      break
-                  except Exception as e:
-                      print(e)
-              if data is None:
-                  sys.exit(f"Could not download {path}")
-              with tempfile.NamedTemporaryFile(suffix=".pkg.tar.zst", delete=False) as f:
-                  f.write(data)
-                  tmp = f.name
-              subprocess.run(
-                  ["sudo", "tar", "--zstd", "-xf", tmp, "-C", "/",
-                   "--exclude=.BUILDINFO", "--exclude=.MTREE", "--exclude=.PKGINFO", "--exclude=.INSTALL"],
-                  check=True)
-              os.unlink(tmp)
-
-          # required libs
-          for name in ("ps4-zlib", "ps4-libpng", "ps4-openssl"):
-              p = find(name)
-              if not p:
-                  sys.exit(f"Package {name} not found in PacBrew repo")
-              install_pkg(p)
-
-          # SDK: PacBrew first, else OpenOrbis release
-          sdk_ok = False
-          p = find("ps4-openorbis")
-          if p:
-              try:
-                  install_pkg(p)
-                  sdk_ok = os.path.isdir("/opt/pacbrew/ps4/openorbis") and bool(os.listdir("/opt/pacbrew/ps4/openorbis"))
-              except Exception as e:
-                  print("pacbrew openorbis failed:", e)
-
-          if not sdk_ok:
-              rel = json.loads(http("https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest"))
-              assets = [a for a in rel.get("assets", [])
-                        if re.search(r"\.(tar\.gz|tgz|tar\.xz|tar\.zst)$", a["name"])]
-              if not assets:
-                  sys.exit("No OpenOrbis toolchain tarball found in latest release")
-              assets.sort(key=lambda a: (0 if "linux" in a["name"].lower() else 1))
-              a = assets[0]
-              print("OpenOrbis asset:", a["name"])
-              data = http(a["browser_download_url"], binary=True)
-              tmpd = tempfile.mkdtemp()
-              arc = os.path.join(tmpd, a["name"])
-              with open(arc, "wb") as f:
-                  f.write(data)
-              ex = os.path.join(tmpd, "x")
-              os.makedirs(ex)
-              subprocess.run(["tar", "-xf", arc, "-C", ex], check=True)
-              kids = os.listdir(ex)
-              root = os.path.join(ex, kids[0]) if len(kids) == 1 and os.path.isdir(os.path.join(ex, kids[0])) else ex
-              subprocess.run(["bash", "-c", f"cp -a '{root}'/. /opt/pacbrew/ps4/openorbis/"], check=True)
-              sdk_ok = True
-
-          print("OK")
-          PY
-          ls /opt/pacbrew/ps4/openorbis | head -50
-          ls /opt/pacbrew/ps4/usr | head -50
+          ls -la /opt/pacbrew/ps4/ /opt/pacbrew/ps4/openorbis | head -60
+          find /opt/pacbrew/ps4 \( -name 'libz.a' -o -name 'libpng*.a' -o -name 'libssl.a' -o -name 'crt1.o' -o -name 'link.x' \) | head -20
 
       - name: Clone ps4-kit
         run: |
