@@ -11,7 +11,7 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y wget gpg ca-certificates cmake ninja-build meson pkg-config python3-pip python3-venv bison flex gperf ruby unifdef libglib2.0-dev-bin glslang-tools dotnet-sdk-8.0
+          sudo apt-get install -y wget gpg ca-certificates cmake ninja-build meson pkg-config python3-pip python3-venv bison flex gperf ruby unifdef libglib2.0-dev-bin glslang-tools
           wget -qO- "http://apt.llvm.org/llvm-snapshot.gpg.key" | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
           echo "deb [trusted=yes] https://pacbrew.github.io/pacbrew-repo/ ./" | sudo tee /etc/apt/sources.list.d/pacbrew.list
