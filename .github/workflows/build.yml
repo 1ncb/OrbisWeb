@@ -17,7 +17,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang-22 lld-22 llvm-22 zstd
           sudo mkdir -p /opt/pacbrew/ps4/openorbis /opt/pacbrew/ps4/usr
-          python3 -c "import urllib.request, json, subprocess; rel=json.loads(urllib.request.urlopen('https://api.github.com/repos/PacBrew/pacbrew-repo/releases/latest').read()); [subprocess.run(['bash','-c',f'curl -fL {a["browser_download_url"]} | sudo tar --zstd -xf - -C / --exclude=.BUILDINFO --exclude=.MTREE --exclude=.PKGINFO'], check=True) for a in rel['assets'] if any(a['name'].startswith(p) for p in ('ps4-openorbis-','ps4-zlib-','ps4-libpng-','ps4-openssl-'))]" 
+          python3 -c "import urllib.request, json, subprocess; rel=json.loads(urllib.request.urlopen('https://api.github.com/repos/PacBrew/pacbrew-repo/releases/latest').read()); [subprocess.run(['bash','-c',f'curl -fL {a["browser_download_url"]} | sudo tar --zstd -xf - -C / --exclude=.BUILDINFO --exclude=.MTREE --exclude=.PKGINFO'], check=True) for a in assets if any(a['name'].startswith(p) for p in ('ps4-openorbis-','ps4-zlib-','ps4-libpng-','ps4-openssl-'))]" 
           for b in clang clang++ lld ld.lld llvm-ar llvm-objcopy llvm-nm llvm-ranlib llvm-strip; do
             sudo ln -sf /usr/bin/$b-22 /usr/local/bin/$b
             sudo ln -sf /usr/bin/$b-22 /usr/local/bin/$b-21
