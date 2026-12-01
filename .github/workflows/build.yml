@@ -192,22 +192,35 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v3-${{ hashFiles('scripts/*.sh', 'patches/**') }}
+          key: wisp-full-v4-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build ps4-kit sysroot and Mesa
         if: steps.cache-wb.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          export PATH="/usr/local/bin:$PATH"
           chmod -R a+rx "$HOME/ps4-kit"
+
+          find "$HOME/ps4-kit" "$HOME/ps4kit-build" -maxdepth 5 -type f \( -name '*.sh' -o -name '*.ini' -o -name '*.txt' -o -name '*.cmake' -o -name '*.py' \) 2>/dev/null \
+            | xargs -r sed -i 's|-fuse-ld=/usr/bin/ld\.lld-[0-9]\+|-fuse-ld=lld|g; s|-fuse-ld=ld\.lld-[0-9]\+|-fuse-ld=lld|g; s|/usr/bin/ld\.lld-[0-9]\+|lld|g'
+
+          rm -rf "$HOME/ps4kit-build/src/mesa/build/mesa"
+
           bash "$HOME/ps4-kit/toolchain/prepare-sysroot.sh"
           bash "$HOME/ps4-kit/toolchain/build-libcxx.sh"
           bash "$HOME/ps4-kit/toolchain/build-runtime.sh"
+
+          find "$HOME/ps4-kit" "$HOME/ps4kit-build" -maxdepth 5 -type f \( -name '*.sh' -o -name '*.ini' -o -name '*.txt' -o -name '*.cmake' -o -name '*.py' \) 2>/dev/null \
+            | xargs -r sed -i 's|-fuse-ld=/usr/bin/ld\.lld-[0-9]\+|-fuse-ld=lld|g; s|-fuse-ld=ld\.lld-[0-9]\+|-fuse-ld=lld|g; s|/usr/bin/ld\.lld-[0-9]\+|lld|g'
+          rm -rf "$HOME/ps4kit-build/src/mesa/build/mesa"
+
           bash "$HOME/ps4-kit/gpu/build-mesa.sh"
 
       - name: Fetch and build Wisp dependencies and WPE WebKit
         if: steps.cache-wb.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          export PATH="/usr/local/bin:$PATH"
           git config --global user.email "ci@local"
           git config --global user.name "CI"
 
@@ -280,11 +293,12 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v3-${{ hashFiles('scripts/*.sh', 'patches/**') }}
+          key: wisp-full-v4-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build offline TomsBasics PKG
         run: |
           set -euo pipefail
+          export PATH="/usr/local/bin:$PATH"
           source "$HOME/wisp/scripts/env.sh"
           mkdir -p "$WB/build/app"
 
