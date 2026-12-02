@@ -50,7 +50,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -o Dpkg::Use-Pty=0 wget gpg ca-certificates curl jq cmake ninja-build meson pkg-config \
             python3-pip python3-venv bison flex gperf ruby libglib2.0-dev-bin glslang-tools zstd xz-utils \
-            dotnet-runtime-8.0
+            dotnet-runtime-8.0 file
 
           wget -qO- "https://apt.llvm.org/llvm-snapshot.gpg.key" | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
@@ -193,7 +193,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v13-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v14-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build ps4-kit sysroot and Mesa
         if: steps.cache-wb.outputs.cache-hit != 'true'
@@ -206,20 +206,25 @@ jobs:
           python3 - <<'PY'
           import pathlib, re
 
-          root = pathlib.Path.home() / "ps4-kit"
           pat = re.compile(r"-fuse-ld=(?:/usr/bin/)?ld\.lld(?:-[0-9]+)?")
-          for p in root.rglob("*"):
-              if p.is_file() and p.stat().st_size < 2_000_000:
-                  try:
-                      txt = p.read_text(encoding="utf-8", errors="ignore")
-                  except Exception:
-                      continue
-                  if "fuse-ld" in txt or "ld.lld" in txt:
-                      new_txt = pat.sub("-fuse-ld=lld", txt)
-                      new_txt = re.sub(r"(['\"])(?:/usr/bin/)?ld\.lld(?:-[0-9]+)?\1", r"\1lld\1", new_txt)
-                      if new_txt != txt:
-                          p.write_text(new_txt, encoding="utf-8")
-                          print(f"Patched: {p}")
+          for base in [pathlib.Path.home() / "ps4-kit", pathlib.Path("/opt/pacbrew")]:
+              if not base.exists():
+                  continue
+              for p in base.rglob("*"):
+                  if p.is_file() and not p.is_symlink() and p.stat().st_size < 2_000_000:
+                      try:
+                          raw = p.read_bytes()
+                      except Exception:
+                          continue
+                      if b"\x00" in raw:
+                          continue
+                      txt = raw.decode("utf-8", errors="ignore")
+                      if "fuse-ld" in txt or "ld.lld" in txt:
+                          new_txt = pat.sub("-fuse-ld=lld", txt)
+                          new_txt = re.sub(r"(['\"])(?:/usr/bin/)?ld\.lld(?:-[0-9]+)?\1", r"\1lld\1", new_txt)
+                          if new_txt != txt:
+                              p.write_text(new_txt, encoding="utf-8")
+                              print(f"Patched: {p}")
           PY
 
           rm -rf "$HOME/ps4kit-build/src/mesa/build/mesa"
@@ -243,8 +248,8 @@ jobs:
               cat "$HOME/wisp-build/logs/deps-libffi.log" || true
             fi
             if [ -f "$HOME/wisp-build/build/deps/libffi/config.log" ]; then
-              echo "=== libffi config.log (conftest & errors) ==="
-              grep -n -C 12 -E "C compiler cannot create executables|conftest\.c|error:|ld\.lld|clang" "$HOME/wisp-build/build/deps/libffi/config.log" | tail -n 120 || true
+              echo "=== libffi config.log ==="
+              grep -n -B 25 -A 5 "failed program was" "$HOME/wisp-build/build/deps/libffi/config.log" | tail -n 120 || true
             fi
           }
           trap 'on_err' ERR
@@ -379,9 +384,57 @@ jobs:
           make -j"$(nproc)"
           make install
 
-          echo "=== Checking ps4-cc ==="
-          command -v ps4-cc || true
-          [ -n "$(command -v ps4-cc || true)" ] && head -n 40 "$(command -v ps4-cc)" || true
+          python3 - <<'PY'
+          import pathlib, re
+
+          pat = re.compile(r"-fuse-ld=(?:/usr/bin/)?ld\.lld(?:-[0-9]+)?")
+          for base in [
+              pathlib.Path.home() / "ps4-kit",
+              pathlib.Path.home() / "ps4kit-build",
+              pathlib.Path.home() / "wisp",
+              pathlib.Path.home() / "wisp-build",
+              pathlib.Path("/opt/pacbrew"),
+          ]:
+              if not base.exists():
+                  continue
+              for p in base.rglob("*"):
+                  if p.is_file() and not p.is_symlink() and p.stat().st_size < 2_000_000:
+                      try:
+                          raw = p.read_bytes()
+                      except Exception:
+                          continue
+                      if b"\x00" in raw:
+                          continue
+                      txt = raw.decode("utf-8", errors="ignore")
+                      if "fuse-ld" in txt or "ld.lld" in txt:
+                          new_txt = pat.sub("-fuse-ld=lld", txt)
+                          new_txt = re.sub(r"(['\"])(?:/usr/bin/)?ld\.lld(?:-[0-9]+)?\1", r"\1lld\1", new_txt)
+                          if new_txt != txt:
+                              p.write_text(new_txt, encoding="utf-8")
+                              print(f"Patched: {p}")
+          PY
+
+          for tool in ps4-cc ps4-c++ ps4-clang ps4-clang++; do
+            REAL_BIN="$(command -v "$tool" || true)"
+            if [ -n "$REAL_BIN" ] && [ "$REAL_BIN" != "/usr/local/bin/$tool" ]; then
+              if file "$REAL_BIN" | grep -qvE "script|text"; then
+                sudo tee "/usr/local/bin/$tool" >/dev/null <<EOF
+          #!/usr/bin/env bash
+          args=()
+          for a in "\$@"; do
+            case "\$a" in
+              -fuse-ld=/usr/bin/ld.lld*|-fuse-ld=ld.lld*) args+=("-fuse-ld=lld") ;;
+              *) args+=("\$a") ;;
+            esac
+          done
+          exec "$REAL_BIN" "\${args[@]}"
+          EOF
+                sudo sed -i 's/^          //' "/usr/local/bin/$tool"
+                sudo chmod +x "/usr/local/bin/$tool"
+                echo "Shimmed binary wrapper: $tool -> $REAL_BIN"
+              fi
+            fi
+          done
 
           bash ~/wisp/scripts/build-deps.sh
 
@@ -417,7 +470,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v13-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v14-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build offline TomsBasics PKG
         run: |
@@ -425,6 +478,25 @@ jobs:
           export PATH="/usr/local/bin:$PATH"
           source "$HOME/wisp/scripts/env.sh"
           mkdir -p "$WB/build/app"
+
+          dl_as() {
+            local out_name="$1"
+            shift
+            local tmp_file="${out_name}.part"
+            for u in "$@"; do
+              rm -f "$tmp_file"
+              echo "Trying ($out_name): $u"
+              if curl -fL -sS --connect-timeout 15 --max-time 90 --retry 1 --retry-delay 2 --retry-all-errors "$u" -o "$tmp_file" && [ -s "$tmp_file" ]; then
+                mv -f "$tmp_file" "$out_name"
+                echo "OK ($out_name) from $u ($(stat -c %s "$out_name") bytes)"
+                return 0
+              fi
+              rm -f "$tmp_file"
+              echo "::warning::Timeout/stall/error on $u -> falling back"
+            done
+            echo "::error::All mirrors failed for $out_name"
+            return 1
+          }
 
           env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS \
             cmake -S "$WISP/app" -B "$WB/build/app" -G Ninja \
