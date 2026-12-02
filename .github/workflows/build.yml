@@ -205,7 +205,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v16-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v18-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
           restore-keys: |
             wisp-partial-v1-
 
@@ -408,9 +408,6 @@ jobs:
             "https://github.com/unicode-org/icu/releases/download/release-77-1/icu4c-77_1-src.tgz" \
             "https://github.com/unicode-org/icu/archive/refs/tags/release-77-1.tar.gz"
 
-          # ICU host build. build-deps.sh passes this directory to the cross ICU as
-          # --with-cross-build, which needs a host BUILD directory (bin/ tools +
-          # config/icucross.mk), not an install prefix. So build in place, no `make install`.
           ICU_HOST="$HOME/pschrome-build/build/icu-host"
           if [ ! -x "$ICU_HOST/bin/icupkg" ] || [ ! -f "$ICU_HOST/config/icucross.mk" ]; then
             rm -rf "$HOME/pschrome-build/src/icu" "$ICU_HOST" "$HOME/pschrome-build/build/icu-host-build"
@@ -480,20 +477,12 @@ jobs:
             fi
           done
 
-          # libffi's "pointer authentication" check is a feature probe: a compile
-          # failure there just means "no" (expected on x86_64). Pin the answer via
-          # the autoconf cache variable instead of editing configure.
           export libffi_cv_as_ptrauth=no
 
-          # zlib and libpng are needed by glib/freetype/WebKit but are neither built by
-          # build-deps.sh nor on the include path. Build them for the PS4 target straight
-          # with clang (compile-only + ar, no ./configure link/run probes, which is what
-          # failed before) into the sysroot the deps already use.
           SYSROOT="$HOME/wisp-build/sysroot"
           mkdir -p "$SYSROOT/include" "$SYSROOT/lib/pkgconfig"
           PS4_CFLAGS="--target=x86_64-pc-freebsd12-elf -D__PS4__ -D__OPENORBIS__ -D__ORBIS__ -DPS4 -D__BSD_VISIBLE -D_BSD_SOURCE -fPIC -funwind-tables -march=btver2 -isysroot /opt/pacbrew/ps4/openorbis -nostdlibinc -isystem $HOME/ps4kit-build/sysroot/libc-overlay -isystem $SYSROOT/include -isystem $HOME/ps4kit-build/sysroot/include -isystem /opt/pacbrew/ps4/openorbis/include -O2 -w -D_FILE_OFFSET_BITS=64"
 
-          # build_static_lib <libname> <srcdir> "<required sources>" "<optional sources>"
           build_static_lib() {
             local name="$1" dir="$2" req="$3" opt="$4" f
             local objs=()
@@ -514,7 +503,7 @@ jobs:
             llvm-ranlib "$SYSROOT/lib/lib$name.a"
           }
 
-          write_pc() { # <file> <name> <version> <description> <libs> <requires>
+          write_pc() {
             printf 'prefix=%s\nlibdir=${prefix}/lib\nincludedir=${prefix}/include\n\nName: %s\nDescription: %s\nVersion: %s\nRequires: %s\nLibs: -L${libdir} %s\nCflags: -I${includedir}\n' \
               "$SYSROOT" "$2" "$4" "$3" "${6:-}" "$5" > "$SYSROOT/lib/pkgconfig/$1"
           }
@@ -547,8 +536,6 @@ jobs:
             ln -sf libpng16.pc "$SYSROOT/lib/pkgconfig/libpng.pc"
           fi
 
-          # OpenSSL (needed by glib-networking). Reuse a PacBrew build if one exists,
-          # otherwise cross-build libssl/libcrypto directly (no link/run probes).
           if [ ! -f "$SYSROOT/lib/libssl.a" ] || [ ! -f "$SYSROOT/lib/libcrypto.a" ] || [ ! -f "$SYSROOT/include/openssl/ssl.h" ]; then
             PB_SSL="$(find /opt/pacbrew -name libssl.a 2>/dev/null | head -n 1 || true)"
             PB_CRYPTO="$(find /opt/pacbrew -name libcrypto.a 2>/dev/null | head -n 1 || true)"
@@ -590,7 +577,6 @@ jobs:
           ls -la "$SYSROOT/lib/"*.a
           export PKG_CONFIG_PATH="$SYSROOT/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
-
           echo "== Preflight: host tools =="
           missing=0
           for t in cmake ninja meson pkg-config python3 perl ruby gperf bison flex nasm unifdef msgfmt glib-compile-resources glib-mkenums gdbus-codegen autoconf automake libtoolize xsltproc make clang llvm-ar; do
@@ -602,6 +588,9 @@ jobs:
           ls "$SYSROOT/lib/"*.a 2>/dev/null || true
 
           bash ~/wisp/scripts/build-deps.sh
+
+          sed -i 's/ -Dps4-gl=[^ ]*//g' ~/wisp/scripts/build-mesa.sh
+          rm -rf "$HOME/wisp-build/build/mesa" "$HOME/wisp-build/build/mesa.setup.log"
 
           git -C "$HOME/ps4kit-build/src/mesa" worktree prune
           rm -rf "$HOME/wisp-build/src/mesa"
@@ -635,7 +624,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v16-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v18-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Save partial build caches (on failure, to resume next run)
         if: failure() && steps.cache-wb.outputs.cache-hit != 'true'
