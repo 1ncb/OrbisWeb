@@ -135,7 +135,7 @@ jobs:
             fi
             if [ ! -d /opt/pacbrew/ps4/openorbis/include ]; then
               echo "Falling back to OpenOrbis release tarball"
-              REL="$(curl -fsSL --connect-timeout 15 --max-time 45 -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest)"
+              REL="$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest)"
               URL="$(echo "$REL" | jq -r '[.assets[] | select(.name|test("\\.(tar\\.gz|tgz|tar\\.xz|tar\\.zst)$"))] | (map(select(.name|test("linux";"i")))[0] // .[0]).browser_download_url // empty')"
               [ -n "$URL" ] || { echo "::error::No OpenOrbis toolchain asset found"; exit 1; }
               curl -fL -sS --connect-timeout 15 --max-time 180 --retry 2 --retry-delay 2 --retry-all-errors "$URL" -o /tmp/oo.archive
@@ -193,7 +193,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v14-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v15-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build ps4-kit sysroot and Mesa
         if: steps.cache-wb.outputs.cache-hit != 'true'
@@ -431,10 +431,27 @@ jobs:
           EOF
                 sudo sed -i 's/^          //' "/usr/local/bin/$tool"
                 sudo chmod +x "/usr/local/bin/$tool"
-                echo "Shimmed binary wrapper: $tool -> $REAL_BIN"
+                echo "Shimmed binary wrapper: $tool ->$REAL_BIN"
               fi
             fi
           done
+
+          # Neutralize "Pointer authentication not supported" check in libffi configure if present
+          python3 - <<'PY'
+          import pathlib
+
+          for base in [pathlib.Path.home() / "wisp-build/src", pathlib.Path.home() / "wisp-build/build/deps"]:
+              if not base.exists():
+                  continue
+              for cfg in base.rglob("configure"):
+                  if cfg.is_file() and cfg.stat().st_size < 5_000_000:
+                      txt = cfg.read_text(encoding="utf-8", errors="ignore")
+                      if "Pointer authentication not supported" in txt:
+                          patched = txt.replace("#error Pointer authentication not supported", "/* ptrauth disabled */")
+                          if patched != txt:
+                              cfg.write_text(patched, encoding="utf-8")
+                              print(f"Patched ptrauth check in: {cfg}")
+          PY
 
           bash ~/wisp/scripts/build-deps.sh
 
@@ -470,7 +487,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v14-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v15-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Build offline TomsBasics PKG
         run: |
@@ -485,10 +502,10 @@ jobs:
             local tmp_file="${out_name}.part"
             for u in "$@"; do
               rm -f "$tmp_file"
-              echo "Trying ($out_name): $u"
+              echo "Trying ($out_name):$u"
               if curl -fL -sS --connect-timeout 15 --max-time 90 --retry 1 --retry-delay 2 --retry-all-errors "$u" -o "$tmp_file" && [ -s "$tmp_file" ]; then
                 mv -f "$tmp_file" "$out_name"
-                echo "OK ($out_name) from $u ($(stat -c %s "$out_name") bytes)"
+                echo "OK ($out_name) from$u ($(stat -c %s "$out_name") bytes)"
                 return 0
               fi
               rm -f "$tmp_file"
@@ -513,42 +530,4 @@ jobs:
 
           bash "$HOME/ps4-kit/scripts/build-pkgtool.sh"
 
-          ORB_URL="$(curl -fsSL --connect-timeout 15 --max-time 45 -H "Authorization: Bearer $GITHUB_TOKEN" \
-            "https://api.github.com/repos/iHaiDeeZ/OrbisWeb/releases/tags/v1.02" \
-            | jq -r '[.assets[] | select(.name | endswith(".pkg"))][0].browser_download_url // empty' || true)"
-          dl_as "/tmp/orbisweb.pkg" \
-            "${ORB_URL:-https://github.com/iHaiDeeZ/OrbisWeb/releases/download/v1.02/OrbisWeb-v01.02.pkg}" \
-            "https://github.com/iHaiDeeZ/OrbisWeb/releases/download/v1.02/OrbisWeb-v01.02.pkg"
-
-          EXTRACT="$WB/build/app/extract"
-          rm -rf "$EXTRACT"
-          mkdir -p "$EXTRACT"
-          dotnet "$HOME/ps4kit-build/tools/pkgtool-fixed/PkgTool.Core.dll" pkg_extract /tmp/orbisweb.pkg "$EXTRACT"
-
-          WEBBIN="$(find "$EXTRACT" -name wisp-web.bin | head -n 1)"
-          [ -n "$WEBBIN" ] || { echo "::error::wisp-web.bin not found in extracted PKG"; find "$EXTRACT" | head -100; exit 1; }
-          STAGE="$(dirname "$WEBBIN")"
-          echo "STAGE=$STAGE"
-          for f in wisp-web.bin wisp-web-gpu.bin wisp-net.bin; do
-            [ -f "$STAGE/$f" ] || { echo "::error::$f missing from stage"; ls -la "$STAGE"; exit 1; }
-          done
-
-          cp "$EBOOT" "$STAGE/eboot.bin"
-          rm -rf "$STAGE/game"
-          cp -r "$WISP/app/game" "$STAGE/game"
-
-          rm -rf "$WB/build/app/pkg"
-          mkdir -p "$WB/build/app/pkg"
-          NO_RIGHT_SPRX=1 bash "$HOME/ps4-kit/scripts/make-pkg.sh" "$STAGE" TOMS00001 "Toms Basics" "01.00" TOMSBASICS00000 "$WB/build/app/pkg"
-
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          PKG_FILE="$(find "$WB/build/app/pkg" -name '*.pkg' | head -n 1)"
-          [ -n "$PKG_FILE" ] || { echo "::error::No .pkg produced"; exit 1; }
-          cp "$PKG_FILE" "$GITHUB_WORKSPACE/out/TomsBasics-v01.00.pkg"
-          ls -lh "$GITHUB_WORKSPACE/out"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: TomsBasics-PS4-PKG
-          path: out/TomsBasics-v01.00.pkg
-          if-no-files-found: error
+          ORB_URL="$(
