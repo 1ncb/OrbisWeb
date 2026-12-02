@@ -205,7 +205,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v18-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v19-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
           restore-keys: |
             wisp-partial-v1-
 
@@ -291,6 +291,7 @@ jobs:
           git config --global user.email "ci@local"
           git config --global user.name "CI"
 
+          sed -i "s|PROJ=\"/mnt/e/PS4 Projects/Wisp\"|PROJ=\"\${GITHUB_WORKSPACE:-\$HOME/wisp}\"|" ~/wisp/scripts/setup-tree.sh
           bash ~/wisp/scripts/setup-tree.sh
           S="$HOME/wisp-build/src"
           mkdir -p "$S" "$HOME/pschrome-build/src" "$HOME/pschrome-build/build"
@@ -597,7 +598,12 @@ jobs:
           git -C "$HOME/ps4kit-build/src/mesa" worktree prune
           git -C "$HOME/ps4kit-build/src/mesa" branch -D wisp-egl 2>/dev/null || true
           git -C "$HOME/ps4kit-build/src/mesa" worktree add -b wisp-egl "$HOME/wisp-build/src/mesa" ps4-kit
-          git -C "$HOME/ps4kit-build/src/mesa" apply "$GITHUB_WORKSPACE"/patches/mesa/*.patch
+          shopt -s nullglob
+          MESA_PATCHES=("$GITHUB_WORKSPACE"/patches/mesa/*.patch)
+          if [ "${#MESA_PATCHES[@]}" -gt 0 ]; then
+            git -C "$HOME/wisp-build/src/mesa" apply "${MESA_PATCHES[@]}"
+          fi
+          shopt -u nullglob
           bash ~/wisp/scripts/build-mesa.sh
 
           cd "$S"
@@ -624,7 +630,7 @@ jobs:
             ~/ps4kit-build
             ~/pschrome-build
             ~/wisp-build
-          key: wisp-full-v18-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          key: wisp-full-v19-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
 
       - name: Save partial build caches (on failure, to resume next run)
         if: failure() && steps.cache-wb.outputs.cache-hit != 'true'
