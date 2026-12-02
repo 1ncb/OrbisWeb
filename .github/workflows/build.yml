@@ -559,12 +559,12 @@ jobs:
               rm -rf "$S/openssl-$SSLVER"; tar xf "openssl-$SSLVER.tar.gz" -C "$S"
               OD="$S/openssl-$SSLVER"
               ( cd "$OD" \
-                && env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS \
-                   CC=clang AR=llvm-ar RANLIB=llvm-ranlib \
-                   perl ./Configure BSD-x86_64 no-asm no-shared no-dso no-tests no-apps no-docs \
+                && env -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS \
+                   CC=clang AR=llvm-ar RANLIB=llvm-ranlib CFLAGS="$PS4_CFLAGS" \
+                   perl ./Configure BSD-x86_64 no-asm no-shared no-dso no-tests \
                      no-engine no-async no-sock no-dgram no-comp no-ktls no-secure-memory \
-                     --prefix="$SYSROOT" --openssldir="$SYSROOT/ssl" $PS4_CFLAGS \
-                && make -j"$(nproc)" build_libs )
+                     --prefix="$SYSROOT" --openssldir="$SYSROOT/ssl" \
+                && make -j"$(nproc)" build_libs ) || { echo "::error::OpenSSL configure/build failed"; ls -la "$OD" | head -20; exit 1; }
               cp -f "$OD/libssl.a" "$OD/libcrypto.a" "$SYSROOT/lib/"
               rm -rf "$SYSROOT/include/openssl"; mkdir -p "$SYSROOT/include/openssl"
               cp "$OD"/include/openssl/*.h "$SYSROOT/include/openssl/"
