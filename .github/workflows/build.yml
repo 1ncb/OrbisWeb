@@ -408,15 +408,25 @@ jobs:
             "https://github.com/unicode-org/icu/releases/download/release-77-1/icu4c-77_1-src.tgz" \
             "https://github.com/unicode-org/icu/archive/refs/tags/release-77-1.tar.gz"
 
-          tar xf icu4c-77_1-src.tgz -C "$HOME/pschrome-build/src"
-          rm -rf "$HOME/pschrome-build/build/icu-host-build"
-          mkdir -p "$HOME/pschrome-build/build/icu-host-build"
-          cd "$HOME/pschrome-build/build/icu-host-build"
-          env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS \
-            CC=clang CXX=clang++ \
-            "$HOME/pschrome-build/src/icu/source/configure" --prefix="$HOME/pschrome-build/build/icu-host"
-          make -j"$(nproc)"
-          make install
+          # ICU host build. build-deps.sh passes this directory to the cross ICU as
+          # --with-cross-build, which needs a host BUILD directory (bin/ tools +
+          # config/icucross.mk), not an install prefix. So build in place, no `make install`.
+          ICU_HOST="$HOME/pschrome-build/build/icu-host"
+          if [ ! -x "$ICU_HOST/bin/icupkg" ] || [ ! -f "$ICU_HOST/config/icucross.mk" ]; then
+            rm -rf "$HOME/pschrome-build/src/icu" "$ICU_HOST" "$HOME/pschrome-build/build/icu-host-build"
+            tar xf icu4c-77_1-src.tgz -C "$HOME/pschrome-build/src"
+            test -f "$HOME/pschrome-build/src/icu/source/configure"
+            mkdir -p "$ICU_HOST"
+            ( cd "$ICU_HOST" \
+              && env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS \
+                 CC=clang CXX=clang++ \
+                 "$HOME/pschrome-build/src/icu/source/configure" --disable-tests --disable-samples \
+              && make -j"$(nproc)" )
+          fi
+          for f in bin/icupkg bin/genrb bin/pkgdata bin/gencnval config/icucross.mk; do
+            test -e "$ICU_HOST/$f" || { echo "::error::host ICU missing $f"; ls -la "$ICU_HOST" | head -30; exit 1; }
+          done
+          echo "Host ICU ready in $ICU_HOST"
 
           python3 - <<'PY'
           import pathlib, re
