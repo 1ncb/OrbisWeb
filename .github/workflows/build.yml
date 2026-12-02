@@ -396,7 +396,7 @@ jobs:
             "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.5.0.tar.gz" \
             "https://github.com/webmproject/libwebp/archive/refs/tags/v1.5.0.tar.gz"
 
-          dl_as "libxkbcommon-1.10.0.tar.gz" \
+          dl_as "xkbcommon-1.10.0.tar.gz" \
             "https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.10.0.tar.gz" \
             "https://xkbcommon.org/download/libxkbcommon-1.10.0.tar.xz"
 
