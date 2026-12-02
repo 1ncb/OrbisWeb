@@ -54,7 +54,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -o Dpkg::Use-Pty=0 wget gpg ca-certificates curl jq cmake ninja-build meson pkg-config \
             python3-pip python3-venv bison flex gperf ruby libglib2.0-dev-bin glslang-tools zstd xz-utils \
-            dotnet-runtime-8.0 file
+            dotnet-runtime-8.0 file \
+            nasm unifdef gettext autopoint autoconf automake libtool libtool-bin autoconf-archive \
+            python3-packaging python3-setuptools xsltproc libxml2-utils gawk patch make perl texinfo bzip2 unzip
 
           wget -qO- "https://apt.llvm.org/llvm-snapshot.gpg.key" | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
@@ -204,6 +206,8 @@ jobs:
             ~/pschrome-build
             ~/wisp-build
           key: wisp-full-v16-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+          restore-keys: |
+            wisp-partial-v1-
 
       - name: Build ps4-kit sysroot and Mesa
         if: steps.cache-wb.outputs.cache-hit != 'true'
@@ -212,6 +216,11 @@ jobs:
           trap 'echo "::error::Failed at line $LINENO: $BASH_COMMAND"' ERR
           export PATH="/usr/local/bin:$PATH"
           chmod -R a+rx "$HOME/ps4-kit"
+
+          if [ -f "$HOME/ps4kit-build/.sysroot-mesa-done" ]; then
+            echo "Sysroot + Mesa restored from partial cache; skipping"
+            exit 0
+          fi
 
           python3 - <<'PY'
           import pathlib, re
@@ -245,6 +254,7 @@ jobs:
 
           rm -rf "$HOME/ps4kit-build/src/mesa/build/mesa"
           bash "$HOME/ps4-kit/gpu/build-mesa.sh"
+          touch "$HOME/ps4kit-build/.sysroot-mesa-done"
 
       - name: Fetch and build Wisp dependencies and WPE WebKit
         if: steps.cache-wb.outputs.cache-hit != 'true'
@@ -527,12 +537,59 @@ jobs:
             ln -sf libpng16.pc "$SYSROOT/lib/pkgconfig/libpng.pc"
           fi
 
-          for f in include/zlib.h include/png.h lib/libz.a lib/libpng16.a lib/pkgconfig/zlib.pc lib/pkgconfig/libpng16.pc; do
+          # OpenSSL (needed by glib-networking). Reuse a PacBrew build if one exists,
+          # otherwise cross-build libssl/libcrypto directly (no link/run probes).
+          if [ ! -f "$SYSROOT/lib/libssl.a" ] || [ ! -f "$SYSROOT/lib/libcrypto.a" ] || [ ! -f "$SYSROOT/include/openssl/ssl.h" ]; then
+            PB_SSL="$(find /opt/pacbrew -name libssl.a 2>/dev/null | head -n 1 || true)"
+            PB_CRYPTO="$(find /opt/pacbrew -name libcrypto.a 2>/dev/null | head -n 1 || true)"
+            PB_HDR="$(find /opt/pacbrew -path '*/openssl/ssl.h' 2>/dev/null | head -n 1 || true)"
+            if [ -n "$PB_SSL" ] && [ -n "$PB_CRYPTO" ] && [ -n "$PB_HDR" ]; then
+              echo "Reusing PacBrew OpenSSL: $PB_SSL"
+              cp -f "$PB_SSL" "$PB_CRYPTO" "$SYSROOT/lib/"
+              rm -rf "$SYSROOT/include/openssl"
+              cp -r "$(dirname "$PB_HDR")" "$SYSROOT/include/openssl"
+              SSLVER="$(grep -hoE 'OPENSSL_VERSION_STR +"[0-9.]+"' "$SYSROOT/include/openssl/opensslv.h" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+              SSLVER="${SSLVER:-3.0.15}"
+            else
+              SSLVER=3.0.15
+              dl_as "openssl-$SSLVER.tar.gz" \
+                "https://github.com/openssl/openssl/releases/download/openssl-$SSLVER/openssl-$SSLVER.tar.gz" \
+                "https://www.openssl.org/source/openssl-$SSLVER.tar.gz" \
+                "https://ftp.openssl.org/source/old/3.0/openssl-$SSLVER.tar.gz"
+              rm -rf "$S/openssl-$SSLVER"; tar xf "openssl-$SSLVER.tar.gz" -C "$S"
+              OD="$S/openssl-$SSLVER"
+              ( cd "$OD" \
+                && env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS \
+                   CC=clang AR=llvm-ar RANLIB=llvm-ranlib \
+                   perl ./Configure BSD-x86_64 no-asm no-shared no-dso no-tests no-apps no-docs \
+                     no-engine no-async no-sock no-dgram no-comp no-ktls no-secure-memory \
+                     --prefix="$SYSROOT" --openssldir="$SYSROOT/ssl" $PS4_CFLAGS \
+                && make -j"$(nproc)" build_libs )
+              cp -f "$OD/libssl.a" "$OD/libcrypto.a" "$SYSROOT/lib/"
+              rm -rf "$SYSROOT/include/openssl"; mkdir -p "$SYSROOT/include/openssl"
+              cp "$OD"/include/openssl/*.h "$SYSROOT/include/openssl/"
+            fi
+            write_pc libcrypto.pc libcrypto "$SSLVER" "OpenSSL cryptography library" "-lcrypto -lpthread" ""
+            write_pc libssl.pc libssl "$SSLVER" "Secure Sockets Layer and cryptography libraries" "-lssl -lcrypto -lpthread" "libcrypto"
+            write_pc openssl.pc openssl "$SSLVER" "Secure Sockets Layer and cryptography libraries and tools" "" "libssl libcrypto"
+          fi
+
+          for f in include/zlib.h include/png.h lib/libz.a lib/libpng16.a lib/pkgconfig/zlib.pc lib/pkgconfig/libpng16.pc include/openssl/ssl.h lib/libssl.a lib/libcrypto.a lib/pkgconfig/openssl.pc; do
             test -f "$SYSROOT/$f" || { echo "::error::missing $SYSROOT/$f"; exit 1; }
           done
           ls -la "$SYSROOT/lib/"*.a
           export PKG_CONFIG_PATH="$SYSROOT/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
+
+          echo "== Preflight: host tools =="
+          missing=0
+          for t in cmake ninja meson pkg-config python3 perl ruby gperf bison flex nasm unifdef msgfmt glib-compile-resources glib-mkenums gdbus-codegen autoconf automake libtoolize xsltproc make clang llvm-ar; do
+            if command -v "$t" >/dev/null 2>&1; then echo "ok      $t"; else echo "::warning::MISSING host tool: $t"; missing=1; fi
+          done
+          python3 -c "import packaging, setuptools" 2>/dev/null || echo "::warning::python packaging/setuptools missing"
+          echo "== Preflight: target sysroot ($SYSROOT) =="
+          PKG_CONFIG_PATH="$SYSROOT/lib/pkgconfig" pkg-config --list-all 2>/dev/null | sort | head -40 || true
+          ls "$SYSROOT/lib/"*.a 2>/dev/null || true
 
           bash ~/wisp/scripts/build-deps.sh
 
@@ -569,6 +626,16 @@ jobs:
             ~/pschrome-build
             ~/wisp-build
           key: wisp-full-v16-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+
+      - name: Save partial build caches (on failure, to resume next run)
+        if: failure() && steps.cache-wb.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/ps4kit-build
+            ~/pschrome-build
+            ~/wisp-build
+          key: wisp-partial-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Build offline TomsBasics PKG
         run: |
