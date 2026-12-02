@@ -465,30 +465,72 @@ jobs:
           # the autoconf cache variable instead of editing configure.
           export libffi_cv_as_ptrauth=no
 
-          # zlib is required by glib/freetype/libpng-style deps but is not built by
-          # build-deps.sh and is not on the include path (meson: "'zlib.h' file not found").
-          # Build it for the PS4 target into the same sysroot the deps use.
+          # zlib and libpng are needed by glib/freetype/WebKit but are neither built by
+          # build-deps.sh nor on the include path. Build them for the PS4 target straight
+          # with clang (compile-only + ar, no ./configure link/run probes, which is what
+          # failed before) into the sysroot the deps already use.
           SYSROOT="$HOME/wisp-build/sysroot"
-          if [ ! -f "$SYSROOT/include/zlib.h" ] || [ ! -f "$SYSROOT/lib/pkgconfig/zlib.pc" ]; then
-            echo "== Looking for an existing PS4 zlib =="
-            find /opt/pacbrew "$HOME/ps4kit-build" -name zlib.h 2>/dev/null | head -5 || true
+          mkdir -p "$SYSROOT/include" "$SYSROOT/lib/pkgconfig"
+          PS4_CFLAGS="--target=x86_64-pc-freebsd12-elf -D__PS4__ -D__OPENORBIS__ -D__ORBIS__ -DPS4 -D__BSD_VISIBLE -D_BSD_SOURCE -fPIC -funwind-tables -march=btver2 -isysroot /opt/pacbrew/ps4/openorbis -nostdlibinc -isystem $HOME/ps4kit-build/sysroot/libc-overlay -isystem $SYSROOT/include -isystem $HOME/ps4kit-build/sysroot/include -isystem /opt/pacbrew/ps4/openorbis/include -O2 -w -D_FILE_OFFSET_BITS=64"
+
+          # build_static_lib <libname> <srcdir> "<required sources>" "<optional sources>"
+          build_static_lib() {
+            local name="$1" dir="$2" req="$3" opt="$4" f
+            local objs=()
+            rm -rf "$dir/_obj"; mkdir -p "$dir/_obj"
+            for f in $req; do
+              clang $PS4_CFLAGS -I"$dir" -c "$dir/$f.c" -o "$dir/_obj/$f.o" || { echo "::error::$name: failed to compile required $f.c"; return 1; }
+              objs+=("$dir/_obj/$f.o")
+            done
+            for f in $opt; do
+              if clang $PS4_CFLAGS -I"$dir" -c "$dir/$f.c" -o "$dir/_obj/$f.o"; then
+                objs+=("$dir/_obj/$f.o")
+              else
+                echo "::warning::$name: skipped optional $f.c"
+              fi
+            done
+            rm -f "$SYSROOT/lib/lib$name.a"
+            llvm-ar rcs "$SYSROOT/lib/lib$name.a" "${objs[@]}"
+            llvm-ranlib "$SYSROOT/lib/lib$name.a"
+          }
+
+          write_pc() { # <file> <name> <version> <description> <libs> <requires>
+            printf 'prefix=%s\nlibdir=${prefix}/lib\nincludedir=${prefix}/include\n\nName: %s\nDescription: %s\nVersion: %s\nRequires: %s\nLibs: -L${libdir} %s\nCflags: -I${includedir}\n' \
+              "$SYSROOT" "$2" "$4" "$3" "${6:-}" "$5" > "$SYSROOT/lib/pkgconfig/$1"
+          }
+
+          if [ ! -f "$SYSROOT/lib/libz.a" ] || [ ! -f "$SYSROOT/include/zlib.h" ]; then
             dl_as "zlib-1.3.1.tar.gz" \
               "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz" \
               "https://zlib.net/zlib-1.3.1.tar.gz" \
               "https://downloads.sourceforge.net/project/libpng/zlib/1.3.1/zlib-1.3.1.tar.gz"
-            rm -rf "$S/zlib-1.3.1"
-            tar xf zlib-1.3.1.tar.gz -C "$S"
-            mkdir -p "$SYSROOT"
-            ( cd "$S/zlib-1.3.1" \
-              && env -u CFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS \
-                 CC=ps4-cc AR=llvm-ar RANLIB=llvm-ranlib CHOST=x86_64-pc-freebsd12 \
-                 CFLAGS="-O2 -fPIC" ./configure --static --prefix="$SYSROOT" \
-              && make -j"$(nproc)" libz.a \
-              && make install )
-            test -f "$SYSROOT/include/zlib.h"
-            test -f "$SYSROOT/lib/pkgconfig/zlib.pc"
-            ls -la "$SYSROOT/lib/libz.a"
+            rm -rf "$S/zlib-1.3.1"; tar xf zlib-1.3.1.tar.gz -C "$S"
+            ZD="$S/zlib-1.3.1"
+            build_static_lib z "$ZD" "adler32 crc32 deflate infback inffast inflate inftrees trees zutil compress uncompr" "gzclose gzlib gzread gzwrite"
+            cp "$ZD/zlib.h" "$ZD/zconf.h" "$SYSROOT/include/"
+            write_pc zlib.pc zlib 1.3.1 "zlib compression library" "-lz"
           fi
+
+          if [ ! -f "$SYSROOT/lib/libpng16.a" ] || [ ! -f "$SYSROOT/include/png.h" ]; then
+            dl_as "libpng-1.6.44.tar.gz" \
+              "https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.44.tar.gz" \
+              "https://github.com/glennrp/libpng/archive/refs/tags/v1.6.44.tar.gz" \
+              "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.44/libpng-1.6.44.tar.gz"
+            rm -rf "$S/libpng-1.6.44"; mkdir -p "$S/libpng-1.6.44"
+            tar xf libpng-1.6.44.tar.gz --strip-components=1 -C "$S/libpng-1.6.44"
+            PD="$S/libpng-1.6.44"
+            cp "$PD/scripts/pnglibconf.h.prebuilt" "$PD/pnglibconf.h"
+            build_static_lib png16 "$PD" "png pngerror pngget pngmem pngpread pngread pngrio pngrtran pngrutil pngset pngtrans pngwio pngwrite pngwtran pngwutil" ""
+            cp "$PD/png.h" "$PD/pngconf.h" "$PD/pnglibconf.h" "$SYSROOT/include/"
+            ln -sf libpng16.a "$SYSROOT/lib/libpng.a"
+            write_pc libpng16.pc libpng16 1.6.44 "PNG library" "-lpng16 -lz -lm" "zlib"
+            ln -sf libpng16.pc "$SYSROOT/lib/pkgconfig/libpng.pc"
+          fi
+
+          for f in include/zlib.h include/png.h lib/libz.a lib/libpng16.a lib/pkgconfig/zlib.pc lib/pkgconfig/libpng16.pc; do
+            test -f "$SYSROOT/$f" || { echo "::error::missing $SYSROOT/$f"; exit 1; }
+          done
+          ls -la "$SYSROOT/lib/"*.a
           export PKG_CONFIG_PATH="$SYSROOT/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
 
