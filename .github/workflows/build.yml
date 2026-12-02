@@ -30,12 +30,16 @@ jobs:
         run: |
           for f in index.html Build/TPsBasicsWASM.loader.js Build/TPsBasicsWASM.framework.js Build/TPsBasicsWASM.data Build/TPsBasicsWASM.wasm; do
             p="app/game/$f"
-            [ -f "$p" ] \vert{}\vert{} { echo "::error::Missing $p"; exit 1; }
-            echo "$p $(stat -c \%s "$p") bytes"
+            if [ ! -f "$p" ]; then
+              echo "::error::Missing $p"
+              exit 1
+            fi
+            echo "$p $(stat -c %s "$p") bytes"
           done
           for f in Build/TPsBasicsWASM.data Build/TPsBasicsWASM.wasm; do
             if head -c 200 "app/game/$f" | grep -q "git-lfs.github.com"; then
-              echo "::error::app/game/$f is a Git LFS pointer, not real data"; exit 1
+              echo "::error::app/game/$f is a Git LFS pointer, not real data"
+              exit 1
             fi
           done
 
@@ -115,8 +119,8 @@ jobs:
             find_pkgbuild() {
               local n="$1" f
               f="$(grep -rlE "^pkgname=['\"]?${n}['\"]?[[:space:]]*$" /tmp/pbp --include=PKGBUILD 2>/dev/null | head -1 || true)"
-              [ -n "$f" ] \vert{}\vert{} f="$(find /tmp/pbp -type f -name PKGBUILD -path "*/${n}/*" | head -1 || true)"
-              [ -n "$f" ] \vert{}\vert{} f="$(find /tmp/pbp -type f -name PKGBUILD -path "*/${n#ps4-}/*" | head -1 || true)"
+              [ -n "$f" ] || f="$(find /tmp/pbp -type f -name PKGBUILD -path "*/${n}/*" | head -1 || true)"
+              [ -n "$f" ] || f="$(find /tmp/pbp -type f -name PKGBUILD -path "*/${n#ps4-}/*" | head -1 || true)"
               echo "$f"
             }
 
@@ -136,8 +140,11 @@ jobs:
             if [ ! -d /opt/pacbrew/ps4/openorbis/include ]; then
               echo "Falling back to OpenOrbis release tarball"
               REL="$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest)"
-              URL="$(echo "$REL" \vert{} jq -r '[.assets[] \vert{} select(.name\vert{}test("\\.(tar\\.gz\vert{}tgz\vert{}tar\\.xz\vert{}tar\\.zst)$"))] | (map(select(.name|test("linux";"i")))[0] // .[0]).browser_download_url // empty')"
-              [ -n "$URL" ] || { echo "::error::No OpenOrbis toolchain asset found"; exit 1; }
+              URL="$(echo "$REL" | jq -r '[.assets[] | select(.name|test("\\.(tar\\.gz|tgz|tar\\.xz|tar\\.zst)$"))] | (map(select(.name|test("linux";"i")))[0] // .[0]).browser_download_url // empty')"
+              if [ -z "$URL" ]; then
+                echo "::error::No OpenOrbis toolchain asset found"
+                exit 1
+              fi
               curl -fL -sS --connect-timeout 15 --max-time 180 --retry 2 --retry-delay 2 --retry-all-errors "$URL" -o /tmp/oo.archive
               rm -rf /tmp/oo && mkdir /tmp/oo && tar -xf /tmp/oo.archive -C /tmp/oo
               ROOT="$(find /tmp/oo -maxdepth 2 -type d -name include -printf '%h\n' | head -1)"
@@ -150,8 +157,11 @@ jobs:
 
             for p in ps4-zlib ps4-libpng ps4-openssl; do
               f="$(find_pkgbuild "$p")"
-              [ -n "$f" ] || { echo "::error::No PKGBUILD found for $p"; exit 1; }
-              echo "Building $p from$f"
+              if [ -z "$f" ]; then
+                echo "::error::No PKGBUILD found for $p"
+                exit 1
+              fi
+              echo "Building $p from $f"
               ( cd "$(dirname "$f")" && makepkg -f -d --noconfirm --skippgpcheck && install_built )
             done
           fi
@@ -172,7 +182,7 @@ jobs:
       - name: Verify PS4 SDK layout
         run: |
           ls -la /opt/pacbrew/ps4/ /opt/pacbrew/ps4/openorbis | head -60
-          find /opt/pacbrew/ps4 \(-name 'libz.a' -o -name 'libpng*.a' -o -name 'libssl.a' -o -name 'crt1.o' -o -name 'link.x'\) | head -20
+          find /opt/pacbrew/ps4 \( -name 'libz.a' -o -name 'libpng*.a' -o -name 'libssl.a' -o -name 'crt1.o' -o -name 'link.x' \) | head -20
           test -d /opt/pacbrew/ps4/openorbis/include
 
       - name: Clone ps4-kit
@@ -199,7 +209,7 @@ jobs:
         if: steps.cache-wb.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          trap 'echo "::error::Failed at line $LINENO:$BASH_COMMAND"' ERR
+          trap 'echo "::error::Failed at line $LINENO: $BASH_COMMAND"' ERR
           export PATH="/usr/local/bin:$PATH"
           chmod -R a+rx "$HOME/ps4-kit"
 
@@ -242,7 +252,7 @@ jobs:
           set -euo pipefail
           on_err() {
             local rc=$?
-            echo "::error::Failed (rc=$rc) at line $LINENO:$BASH_COMMAND"
+            echo "::error::Failed (rc=$rc) at line $LINENO: $BASH_COMMAND"
             if [ -f "$HOME/wisp-build/logs/deps-libffi.log" ]; then
               echo "=== deps-libffi.log ==="
               cat "$HOME/wisp-build/logs/deps-libffi.log" || true
@@ -268,10 +278,10 @@ jobs:
             local tmp_file="${out_name}.part"
             for u in "$@"; do
               rm -f "$tmp_file"
-              echo "Trying ($out_name):$u"
+              echo "Trying ($out_name): $u"
               if curl -fL -sS --connect-timeout 15 --max-time 90 --retry 1 --retry-delay 2 --retry-all-errors "$u" -o "$tmp_file" && [ -s "$tmp_file" ]; then
                 mv -f "$tmp_file" "$out_name"
-                echo "OK ($out_name) from$u ($(stat -c \%s "$out_name") bytes)"
+                echo "OK ($out_name) from $u ($(stat -c %s "$out_name") bytes)"
                 return 0
               fi
               rm -f "$tmp_file"
@@ -338,4 +348,253 @@ jobs:
 
           dl_as "libgcrypt-1.12.4.tar.bz2" \
             "https://www.gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.4.tar.bz2" \
-            "
+            "https://gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.4.tar.bz2" \
+            "https://mirrors.dotsrc.org/gnupg/libgcrypt/libgcrypt-1.12.4.tar.bz2"
+
+          dl_as "freetype-2.13.3.tar.xz" \
+            "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz" \
+            "https://downloads.sourceforge.net/project/freetype/freetype2/2.13.3/freetype-2.13.3.tar.xz" \
+            "https://gitlab.freedesktop.org/freetype/freetype/-/archive/VER-2-13-3/freetype-VER-2-13-3.tar.gz"
+
+          dl_as "harfbuzz-11.2.1.tar.xz" \
+            "https://github.com/harfbuzz/harfbuzz/releases/download/11.2.1/harfbuzz-11.2.1.tar.xz" \
+            "https://github.com/harfbuzz/harfbuzz/archive/refs/tags/11.2.1.tar.gz"
+
+          dl_as "fontconfig-2.16.0.tar.xz" \
+            "https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.16.0/fontconfig-2.16.0.tar.xz" \
+            "https://www.freedesktop.org/software/fontconfig/release/fontconfig-2.16.0.tar.xz"
+
+          dl_as "libjpeg-turbo-3.1.0.tar.gz" \
+            "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.0/libjpeg-turbo-3.1.0.tar.gz" \
+            "https://downloads.sourceforge.net/project/libjpeg-turbo/3.1.0/libjpeg-turbo-3.1.0.tar.gz"
+
+          dl_as "libwebp-1.5.0.tar.gz" \
+            "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.5.0.tar.gz" \
+            "https://github.com/webmproject/libwebp/archive/refs/tags/v1.5.0.tar.gz"
+
+          dl_as "libxkbcommon-1.10.0.tar.gz" \
+            "https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.10.0.tar.gz" \
+            "https://xkbcommon.org/download/libxkbcommon-1.10.0.tar.xz"
+
+          dl_as "libepoxy-1.5.10.tar.gz" \
+            "https://github.com/anholt/libepoxy/archive/refs/tags/1.5.10.tar.gz" \
+            "https://github.com/anholt/libepoxy/releases/download/1.5.10/libepoxy-1.5.10.tar.gz"
+
+          dl_as "icu4c-77_1-src.tgz" \
+            "https://github.com/unicode-org/icu/releases/download/release-77-1/icu4c-77_1-src.tgz" \
+            "https://github.com/unicode-org/icu/archive/refs/tags/release-77-1.tar.gz"
+
+          tar xf icu4c-77_1-src.tgz -C "$HOME/pschrome-build/src"
+          rm -rf "$HOME/pschrome-build/build/icu-host-build"
+          mkdir -p "$HOME/pschrome-build/build/icu-host-build"
+          cd "$HOME/pschrome-build/build/icu-host-build"
+          env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS \
+            CC=clang CXX=clang++ \
+            "$HOME/pschrome-build/src/icu/source/configure" --prefix="$HOME/pschrome-build/build/icu-host"
+          make -j"$(nproc)"
+          make install
+
+          python3 - <<'PY'
+          import pathlib, re
+
+          pat = re.compile(r"-fuse-ld=(?:/usr/bin/)?ld\.lld(?:-[0-9]+)?")
+          for base in [
+              pathlib.Path.home() / "ps4-kit",
+              pathlib.Path.home() / "ps4kit-build",
+              pathlib.Path.home() / "wisp",
+              pathlib.Path.home() / "wisp-build",
+              pathlib.Path("/opt/pacbrew"),
+          ]:
+              if not base.exists():
+                  continue
+              for p in base.rglob("*"):
+                  if p.is_file() and not p.is_symlink() and p.stat().st_size < 2_000_000:
+                      try:
+                          raw = p.read_bytes()
+                      except Exception:
+                          continue
+                      if b"\x00" in raw:
+                          continue
+                      txt = raw.decode("utf-8", errors="ignore")
+                      if "fuse-ld" in txt or "ld.lld" in txt:
+                          new_txt = pat.sub("-fuse-ld=lld", txt)
+                          new_txt = re.sub(r"(['\"])(?:/usr/bin/)?ld\.lld(?:-[0-9]+)?\1", r"\1lld\1", new_txt)
+                          if new_txt != txt:
+                              p.write_text(new_txt, encoding="utf-8")
+                              print(f"Patched: {p}")
+          PY
+
+          for tool in ps4-cc ps4-c++ ps4-clang ps4-clang++; do
+            REAL_BIN="$(command -v "$tool" || true)"
+            if [ -n "$REAL_BIN" ] && [ "$REAL_BIN" != "/usr/local/bin/$tool" ]; then
+              if file "$REAL_BIN" | grep -qvE "script|text"; then
+                sudo tee "/usr/local/bin/$tool" >/dev/null <<EOF
+          #!/usr/bin/env bash
+          args=()
+          for a in "\$@"; do
+            case "\$a" in
+              -fuse-ld=/usr/bin/ld.lld*|-fuse-ld=ld.lld*) args+=("-fuse-ld=lld") ;;
+              *) args+=("\$a") ;;
+            esac
+          done
+          exec "$REAL_BIN" "\${args[@]}"
+          EOF
+                sudo sed -i 's/^          //' "/usr/local/bin/$tool"
+                sudo chmod +x "/usr/local/bin/$tool"
+                echo "Shimmed binary wrapper: $tool -> $REAL_BIN"
+              fi
+            fi
+          done
+
+          if [ -f "$S/libffi-3.4.8.tar.gz" ] && [ ! -d "$S/libffi" ]; then
+            mkdir -p "$S/libffi"
+            tar xf "$S/libffi-3.4.8.tar.gz" --strip-components=1 -C "$S/libffi"
+            echo "Pre-extracted libffi to $S/libffi"
+          fi
+
+          python3 - <<'PY'
+          import pathlib
+
+          for base in [pathlib.Path.home() / "wisp-build/src", pathlib.Path.home() / "wisp-build/build/deps"]:
+              if not base.exists():
+                  continue
+              for cfg in base.rglob("configure"):
+                  if cfg.is_file() and cfg.stat().st_size < 5_000_000:
+                      txt = cfg.read_text(encoding="utf-8", errors="ignore")
+                      if "Pointer authentication not supported" in txt:
+                          patched = txt.replace("#error Pointer authentication not supported", "/* ptrauth disabled */")
+                          if patched != txt:
+                              cfg.write_text(patched, encoding="utf-8")
+                              print(f"Patched ptrauth check in: {cfg}")
+          PY
+
+          bash ~/wisp/scripts/build-deps.sh
+
+          git -C "$HOME/ps4kit-build/src/mesa" worktree prune
+          rm -rf "$HOME/wisp-build/src/mesa"
+          git -C "$HOME/ps4kit-build/src/mesa" worktree prune
+          git -C "$HOME/ps4kit-build/src/mesa" branch -D wisp-egl 2>/dev/null || true
+          git -C "$HOME/ps4kit-build/src/mesa" worktree add -b wisp-egl "$HOME/wisp-build/src/mesa" ps4-kit
+          git -C "$HOME/ps4kit-build/src/mesa" apply "$GITHUB_WORKSPACE"/patches/mesa/*.patch
+          bash ~/wisp/scripts/build-mesa.sh
+
+          cd "$S"
+          dl_as "wpewebkit-2.54.2.tar.xz" \
+            "https://wpewebkit.org/releases/wpewebkit-2.54.2.tar.xz" \
+            "https://github.com/WebKit/WebKit/archive/refs/tags/wpewebkit-2.54.2.tar.gz"
+          rm -rf "$S/WebKit"
+          mkdir -p "$S/WebKit"
+          tar xf wpewebkit-2.54.2.tar.xz --strip-components=1 -C "$S/WebKit"
+          cd "$S/WebKit"
+          git init -q
+          git add -A
+          git commit -qm "base"
+          git branch -M wisp
+          git am "$GITHUB_WORKSPACE"/patches/webkit/*.patch
+          bash ~/wisp/scripts/build-webkit.sh
+          bash ~/wisp/scripts/pack-webkit.sh
+
+      - name: Save build caches
+        if: steps.cache-wb.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/ps4kit-build
+            ~/pschrome-build
+            ~/wisp-build
+          key: wisp-full-v16-${{ hashFiles('scripts/*.sh', 'patches/**', '.github/workflows/build.yml') }}
+
+      - name: Build offline TomsBasics PKG
+        run: |
+          set -euo pipefail
+          export PATH="/usr/local/bin:$PATH"
+          source "$HOME/wisp/scripts/env.sh"
+          mkdir -p "$WB/build/app"
+
+          dl_as() {
+            local out_name="$1"
+            shift
+            local tmp_file="${out_name}.part"
+            for u in "$@"; do
+              rm -f "$tmp_file"
+              echo "Trying ($out_name): $u"
+              if curl -fL -sS --connect-timeout 15 --max-time 90 --retry 1 --retry-delay 2 --retry-all-errors "$u" -o "$tmp_file" && [ -s "$tmp_file" ]; then
+                mv -f "$tmp_file" "$out_name"
+                echo "OK ($out_name) from $u ($(stat -c %s "$out_name") bytes)"
+                return 0
+              fi
+              rm -f "$tmp_file"
+              echo "::warning::Timeout/stall/error on $u -> falling back"
+            done
+            echo "::error::All mirrors failed for $out_name"
+            return 1
+          }
+
+          env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS \
+            cmake -S "$WISP/app" -B "$WB/build/app" -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$WISP/scripts/wisp-toolchain.cmake" \
+              -DWISP_NO_POISON=ON \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+              -DWISP_VERSION=01.00
+          ninja -C "$WB/build/app" wisp_eboot
+
+          EBOOT="$(find "$WB/build/app" -name eboot.bin -not -path '*/stage/*' -not -path '*/pkg/*' | head -n 1)"
+          if [ -z "$EBOOT" ]; then
+            echo "::error::eboot.bin not produced"
+            exit 1
+          fi
+          echo "eboot: $EBOOT"
+
+          bash "$HOME/ps4-kit/scripts/build-pkgtool.sh"
+
+          ORB_URL="$(curl -fsSL --connect-timeout 15 --max-time 45 -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/iHaiDeeZ/OrbisWeb/releases/tags/v1.02" \
+            | jq -r '[.assets[] | select(.name | endswith(".pkg"))][0].browser_download_url // empty' || true)"
+          dl_as "/tmp/orbisweb.pkg" \
+            "${ORB_URL:-https://github.com/iHaiDeeZ/OrbisWeb/releases/download/v1.02/OrbisWeb-v01.02.pkg}" \
+            "https://github.com/iHaiDeeZ/OrbisWeb/releases/download/v1.02/OrbisWeb-v01.02.pkg"
+
+          EXTRACT="$WB/build/app/extract"
+          rm -rf "$EXTRACT"
+          mkdir -p "$EXTRACT"
+          dotnet "$HOME/ps4kit-build/tools/pkgtool-fixed/PkgTool.Core.dll" pkg_extract /tmp/orbisweb.pkg "$EXTRACT"
+
+          WEBBIN="$(find "$EXTRACT" -name wisp-web.bin | head -n 1)"
+          if [ -z "$WEBBIN" ]; then
+            echo "::error::wisp-web.bin not found in extracted PKG"
+            find "$EXTRACT" | head -100
+            exit 1
+          fi
+          STAGE="$(dirname "$WEBBIN")"
+          echo "STAGE=$STAGE"
+          for f in wisp-web.bin wisp-web-gpu.bin wisp-net.bin; do
+            if [ ! -f "$STAGE/$f" ]; then
+              echo "::error::$f missing from stage"
+              ls -la "$STAGE"
+              exit 1
+            fi
+          done
+
+          cp "$EBOOT" "$STAGE/eboot.bin"
+          rm -rf "$STAGE/game"
+          cp -r "$WISP/app/game" "$STAGE/game"
+
+          rm -rf "$WB/build/app/pkg"
+          mkdir -p "$WB/build/app/pkg"
+          NO_RIGHT_SPRX=1 bash "$HOME/ps4-kit/scripts/make-pkg.sh" "$STAGE" TOMS00001 "Toms Basics" "01.00" TOMSBASICS00000 "$WB/build/app/pkg"
+
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          PKG_FILE="$(find "$WB/build/app/pkg" -name '*.pkg' | head -n 1)"
+          if [ -z "$PKG_FILE" ]; then
+            echo "::error::No .pkg produced"
+            exit 1
+          fi
+          cp "$PKG_FILE" "$GITHUB_WORKSPACE/out/TomsBasics-v01.00.pkg"
+          ls -lh "$GITHUB_WORKSPACE/out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TomsBasics-PS4-PKG
+          path: out/TomsBasics-v01.00.pkg
+          if-no-files-found: error
