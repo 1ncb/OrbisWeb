@@ -252,15 +252,29 @@ jobs:
           set -euo pipefail
           on_err() {
             local rc=$?
+            set +e
+            trap - ERR
+            LOGDIR="$HOME/wisp-build/logs"
+            LASTLOG="$(ls -t "$LOGDIR"/*.log 2>/dev/null | head -n 1)"
+            CFGLOG="$(find "$HOME/wisp-build" -name config.log -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2-)"
+            echo "::group::Diagnostics: newest config.log (${CFGLOG:-none})"
+            if [ -n "$CFGLOG" ]; then
+              grep -n -E "^configure: error|: error:|cannot|not found" "$CFGLOG" | grep -v "Pointer authentication not supported" | tail -n 40
+              echo "--- tail of config.log ---"
+              tail -n 60 "$CFGLOG"
+            fi
+            echo "::endgroup::"
+            echo "::group::Diagnostics: newest build log (${LASTLOG:-none})"
+            if [ -n "$LASTLOG" ]; then
+              grep -n -E "configure: error|\*\*\* |Error [0-9]|error:|undefined reference|No such file|cannot find" "$LASTLOG" | grep -v "Pointer authentication not supported" | tail -n 40
+            fi
+            echo "::endgroup::"
+            if [ -n "$LASTLOG" ]; then
+              echo "=== last 80 lines of $LASTLOG ==="
+              tail -n 80 "$LASTLOG"
+            fi
             echo "::error::Failed (rc=$rc) at line $LINENO: $BASH_COMMAND"
-            if [ -f "$HOME/wisp-build/logs/deps-libffi.log" ]; then
-              echo "=== deps-libffi.log ==="
-              cat "$HOME/wisp-build/logs/deps-libffi.log" || true
-            fi
-            if [ -f "$HOME/wisp-build/build/deps/libffi/config.log" ]; then
-              echo "=== libffi config.log ==="
-              grep -n -B 25 -A 5 "failed program was" "$HOME/wisp-build/build/deps/libffi/config.log" | tail -n 120 || true
-            fi
+            exit "$rc"
           }
           trap 'on_err' ERR
           export PATH="/usr/local/bin:$PATH"
@@ -446,27 +460,10 @@ jobs:
             fi
           done
 
-          if [ -f "$S/libffi-3.4.8.tar.gz" ] && [ ! -d "$S/libffi" ]; then
-            mkdir -p "$S/libffi"
-            tar xf "$S/libffi-3.4.8.tar.gz" --strip-components=1 -C "$S/libffi"
-            echo "Pre-extracted libffi to $S/libffi"
-          fi
-
-          python3 - <<'PY'
-          import pathlib
-
-          for base in [pathlib.Path.home() / "wisp-build/src", pathlib.Path.home() / "wisp-build/build/deps"]:
-              if not base.exists():
-                  continue
-              for cfg in base.rglob("configure"):
-                  if cfg.is_file() and cfg.stat().st_size < 5_000_000:
-                      txt = cfg.read_text(encoding="utf-8", errors="ignore")
-                      if "Pointer authentication not supported" in txt:
-                          patched = txt.replace("#error Pointer authentication not supported", "/* ptrauth disabled */")
-                          if patched != txt:
-                              cfg.write_text(patched, encoding="utf-8")
-                              print(f"Patched ptrauth check in: {cfg}")
-          PY
+          # libffi's "pointer authentication" check is a feature probe: a compile
+          # failure there just means "no" (expected on x86_64). Pin the answer via
+          # the autoconf cache variable instead of editing configure.
+          export libffi_cv_as_ptrauth=no
 
           bash ~/wisp/scripts/build-deps.sh
 
